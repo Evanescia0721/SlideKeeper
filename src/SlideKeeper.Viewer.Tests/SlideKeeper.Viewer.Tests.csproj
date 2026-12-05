@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net46</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+    <RootNamespace>SlideKeeper.Viewer.Tests</RootNamespace>
+    <AssemblyName>SlideKeeper.Viewer.Tests</AssemblyName>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="All" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Windows.Forms" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\SlideKeeper.Core\SlideKeeper.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\SlideKeeper.Viewer\**\*.cs"
+             Exclude="..\SlideKeeper.Viewer\Program.cs;..\SlideKeeper.Viewer\Properties\AssemblyInfo.cs;..\SlideKeeper.Viewer\obj\**;..\SlideKeeper.Viewer\bin\**"
+             Link="Viewer\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="..\SlideKeeper.App\StartupOptions.cs" Link="StartupOptions.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\assets\icon\app.ico" Condition="Exists('..\..\assets\icon\app.ico')">
+      <LogicalName>SlideKeeper.App.app.ico</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+
+</Project>

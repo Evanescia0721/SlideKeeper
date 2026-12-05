@@ -1,0 +1,80 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net46</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+    <RootNamespace>SlideKeeper.App</RootNamespace>
+    <AssemblyName>SlideKeeper</AssemblyName>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <Deterministic>true</Deterministic>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon Condition="Exists('..\..\assets\icon\app.ico')">..\..\assets\icon\app.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="All" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Windows.Forms" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\SlideKeeper.Core\SlideKeeper.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\SlideKeeper.Agent\**\*.cs"
+             Exclude="..\SlideKeeper.Agent\Program.cs;..\SlideKeeper.Agent\TrayApplicationContext.cs;..\SlideKeeper.Agent\Properties\AssemblyInfo.cs;..\SlideKeeper.Agent\obj\**;..\SlideKeeper.Agent\bin\**"
+             Link="Agent\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="..\SlideKeeper.Viewer\**\*.cs"
+             Exclude="..\SlideKeeper.Viewer\Program.cs;..\SlideKeeper.Viewer\Properties\AssemblyInfo.cs;..\SlideKeeper.Viewer\obj\**;..\SlideKeeper.Viewer\bin\**"
+             Link="Viewer\%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\assets\icon\app.ico" Condition="Exists('..\..\assets\icon\app.ico')">
+      <LogicalName>SlideKeeper.App.app.ico</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+
+  <!-- 不带 AI 版（SlideKeeperNoAi=true）：编译时整段排除 AI 解答，产物里不含 AI 代码与端点 -->
+  <PropertyGroup Condition="'$(SlideKeeperNoAi)'=='true'">
+    <DefineConstants>$(DefineConstants);SLIDEKEEPER_NOAI</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(SlideKeeperNoAi)'=='true'">
+    <Compile Remove="..\SlideKeeper.Viewer\AiAnswerDataContract.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiAnswerLoadRunner.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiAnswerPanel.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiAnswerResultParser.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiInputBarControl.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiPageLoadRunner.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiPanelLogic.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiResultControls.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiSelectionBarPanel.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\CachingAiAnswerProvider.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\HttpAiAnswerProvider.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiHttpTransport.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiTutorPayloadBuilder.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiCustomSettings.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\DirectAiAnswerProvider.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiResponseSanitizer.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiProviderFactory.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiSettingsDialog.cs" />
+  </ItemGroup>
+
+  <!-- 自定义 AI 版（SlideKeeperByok=true，v1.6.4）：排除内置中转提供者（含中转地址），
+       只保留用户自填 Key 的直连提供者；产物里不含中转地址字符串。 -->
+  <PropertyGroup Condition="'$(SlideKeeperByok)'=='true'">
+    <DefineConstants>$(DefineConstants);SLIDEKEEPER_BYOK</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(SlideKeeperByok)'=='true'">
+    <Compile Remove="..\SlideKeeper.Viewer\HttpAiAnswerProvider.cs" />
+  </ItemGroup>
+
+</Project>
