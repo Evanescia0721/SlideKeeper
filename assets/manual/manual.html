@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>课件管家使用说明</title>
+<style>
+  @page { size: A4; margin: 0; }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; box-sizing: border-box; }
+  body {
+    margin: 0; background: #F7F4EC; color: #2A2823;
+    font-family: "Noto Sans CJK SC", "Source Han Sans SC", sans-serif;
+    font-size: 11pt; line-height: 1.8;
+  }
+  .page { padding: 16mm 15mm 12mm 15mm; }
+  h1 {
+    font-family: "Noto Serif CJK SC", serif; font-size: 23pt; font-weight: 700;
+    color: #1F1E1B; margin: 0 0 2mm 0; letter-spacing: 1px;
+  }
+  .subtitle { color: #6E675C; font-size: 10.5pt; margin-bottom: 5mm; }
+  .rule { height: 3px; background: #C96442; border-radius: 2px; margin-bottom: 6mm; }
+  .intro {
+    background: #FFFDF8; border: 1px solid #E5DFD2; border-radius: 10px;
+    padding: 4mm 5mm; margin-bottom: 7mm; font-size: 11.5pt;
+  }
+  h2 {
+    font-family: "Noto Serif CJK SC", serif; font-size: 14.5pt; color: #1F1E1B;
+    margin: 6.5mm 0 2.5mm 0; display: flex; align-items: center; gap: 3mm;
+  }
+  h2 .no {
+    background: #1F1E1B; color: #FFFDF8; font-family: "Noto Sans CJK SC", sans-serif;
+    font-size: 10.5pt; width: 7mm; height: 7mm; border-radius: 2.5mm;
+    display: inline-flex; align-items: center; justify-content: center; flex: none;
+  }
+  p { margin: 0 0 2mm 0; }
+  .item { margin-bottom: 2.2mm; }
+  .item b { color: #1F1E1B; }
+  .warn {
+    background: #F3E4DC; border-left: 3.5px solid #C96442; border-radius: 0 8px 8px 0;
+    padding: 3mm 4.5mm; margin: 3.5mm 0; font-size: 10.8pt;
+  }
+  table { width: 100%; border-collapse: collapse; margin-top: 2mm; font-size: 10.8pt; }
+  th {
+    background: #1F1E1B; color: #FFFDF8; text-align: left; padding: 2.2mm 3.5mm;
+    font-weight: 500;
+  }
+  th:first-child { border-radius: 8px 0 0 0; } th:last-child { border-radius: 0 8px 0 0; }
+  td { padding: 2.2mm 3.5mm; border-bottom: 1px solid #E5DFD2; vertical-align: top; }
+  td:first-child { width: 34%; color: #1F1E1B; font-weight: 500; }
+  tr:nth-child(even) td { background: #FFFDF8; }
+  .foot { margin-top: 8mm; color: #9A927F; font-size: 9pt; text-align: center; }
+</style>
+</head>
+<body>
+<div class="page">
+  <h1>课件管家 · 使用说明</h1>
+  <div class="subtitle">给第一次用的老师 &nbsp;|&nbsp; 适用版本 v1.6</div>
+  <div class="rule"></div>
+
+  <div class="intro">装在教室白板电脑上，平时躲在后台，自动把桌面、QQ / 微信、U 盘里的课件按学科收好。上课或晚修时打开它，点一下就能找到课件、全屏放映。全程在这台电脑上运行，不联网、不上传文件。</div>
+
+  <h2><span class="no">1</span>首次安装（班主任看这里）</h2>
+  <p class="item"><b>解压到 D 盘。</b>把压缩包里的 SlideKeeper 文件夹解压到 D 盘，比如 D:\SlideKeeper。里面的 fonts 文件夹要和 SlideKeeper.exe 放在一起，不要删。</p>
+  <p class="item"><b>双击运行。</b>打开文件夹，双击 SlideKeeper.exe 就行。教室的老电脑也能直接跑，不用再装别的软件。</p>
+  <p class="item"><b>剩下的它自己办。</b>第一次运行，它会自动在桌面建好「课件管家」图标、设好开机自启。以后每次开机，它只在右下角托盘里悄悄干活，不弹窗口挡屏幕。</p>
+
+  <h2><span class="no">2</span>收课件全自动，不用管</h2>
+  <p class="item"><b>收哪些地方。</b>桌面、下载、文档三个文件夹，还有电脑版 QQ、微信的接收文件夹。支持 PPT、PDF、Word、WPS、希沃、鸿合等 17 种格式，统一按「学科 \ 年月」存进 D:\班级课件库。</p>
+  <p class="item"><b>U 盘留底。</b>插上 U 盘打开过的课件（200MB 以内），它会复制一份存进课件库，原文件不动。</p>
+  <p class="item"><b>桌面定时收。</b>桌面上的课件放满 24 小时会被收进库里。第一次收走时，右下角会冒气泡提醒一声。</p>
+  <p class="item"><b>先问过再搬。</b>第一次整理其他盘里的课件时，它会先列一张清单，点了「确认搬运」才会动，不会背着你乱搬。</p>
+  <div class="warn">第二天发现桌面上的课件不见了，不是丢了，是被收进课件库了。打开「课件管家」搜一下名字就能找到。</div>
+
+  <h2><span class="no">3</span>上课、晚修找课件</h2>
+  <p class="item"><b>打开。</b>双击桌面上的「课件管家」图标。</p>
+  <p class="item"><b>找。</b>左边按学科选；最下面的搜索框输课件名里的几个字就能搜；时间可以按近 3 天、近 7 天、本月、全部筛；点「今日新增」看今天刚收进来的；找答案版课件就打开「仅看答案」开关。新收的课件会自动出现在列表里，不用刷新。</p>
+  <p class="item"><b>放。</b>点列表里任意一行就打开，PPT 会优先用 WPS 全屏放映，按 Esc 退出。每行右边有「编辑」「改科」「放映」三个按钮：要改内容点编辑，学科分错了点改科。也可以先点「多选」，勾上好几份一起改科、一起放映。</p>
+  <p class="item"><b>字太小。</b>左下角把字号切到「大屏」，白板上看得更清楚。</p>
+
+  <h2><span class="no">4</span>常见问题</h2>
+  <table>
+    <tr><th>遇到的情况</th><th>怎么办</th></tr>
+    <tr><td>点右上角 × 关不掉</td><td>正常。点 × 只是缩回右下角托盘，它还在后台收课件。想彻底关，右键托盘图标，选「暂停收集」或「彻底退出」。</td></tr>
+    <tr><td>QQ / 微信刚收到的课件没出现</td><td>先确认文件已经在聊天窗口里下载好、并且点开过一次。收进来之后列表会自动更新，稍等几秒。</td></tr>
+    <tr><td>文件收错了，能退回去吗</td><td>能。打开「设置」，点「撤销最近归档」，最近收错的那一份就会退回原处。</td></tr>
+    <tr><td>想换个界面，或关掉开机自启</td><td>都在「设置」里：开机自启、自动收集可以开关，界面能在「蓝绿」和「暖纸课堂」之间换。</td></tr>
+    <tr><td>怎么备份课件</td><td>把整个 D:\班级课件库 文件夹拷到 U 盘里就行。</td></tr>
+  </table>
+
+  <div class="foot">课件管家（SlideKeeper）v1.6 · 课件都存在这台电脑的 D:\班级课件库，不经过任何网络</div>
+</div>
+</body>
+</html>

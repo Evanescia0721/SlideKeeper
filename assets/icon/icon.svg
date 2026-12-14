@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="256" y2="256">
+      <stop offset="0" stop-color="#3D8BFD"/>
+      <stop offset="1" stop-color="#2F9BE8"/>
+    </linearGradient>
+    <linearGradient id="glow" x1="0" y1="0" x2="0" y2="256">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- squircle base -->
+  <rect x="4" y="4" width="248" height="248" rx="56" ry="56" fill="url(#bg)"/>
+  <rect x="4" y="4" width="248" height="248" rx="56" ry="56" fill="url(#glow)"/>
+
+  <!-- stand/base -->
+  <path d="M112 182 L144 182 L152 200 L104 200 Z" fill="#FFFFFF"/>
+  <rect x="96" y="198" width="64" height="12" rx="6" fill="#FFFFFF"/>
+
+  <!-- screen -->
+  <rect x="48" y="60" width="160" height="116" rx="16" fill="#FFFFFF"/>
+
+  <!-- play triangle -->
+  <path d="M112 94 L156 118 L112 142 Z" fill="#FF7A45"/>
+
+  <!-- archived checkmark badge -->
+  <circle cx="190" cy="64" r="22" fill="#FFB020"/>
+  <path d="M179 64 L187 72 L202 55" fill="none" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
