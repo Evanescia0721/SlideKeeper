@@ -390,6 +390,19 @@ namespace SlideKeeper.Viewer.Tests
                 TestAssert.Equal(11, resultView.BodyCachedBlockCountForTest, "6 轮（1 无问条 + 5 问条 + 6 卡）共缓存 11 个块");
                 TestAssert.Equal(0, resultView.BodyScrollOffsetForTest, "Top 模式滚到 0");
 
+                resultView.PageBody(true);
+                TestAssert.Equal(AiPanelLayoutHelper.PageStep(resultView.BodyViewportHeight),
+                    resultView.BodyScrollOffsetForTest, "下翻一屏保留约一成上下文");
+                resultView.PageBody(false);
+                TestAssert.Equal(0, resultView.BodyScrollOffsetForTest, "上翻返回原位");
+                resultView.ScrollBodyToBottomForTest();
+                int oldOffset = resultView.BodyScrollOffsetForTest;
+                resultView.Height = 700;
+                resultView.Height = 450;
+                resultView.Height = 300;
+                TestAssert.Equal(oldOffset, resultView.BodyScrollOffsetForTest, "连续缩放后恢复末尾阅读位置");
+                resultView.ScrollBodyToOffsetForTest(0);
+
                 int measuresAfterBind = resultView.BodyLayoutMeasurePassCountForTest;
                 TestAssert.True(measuresAfterBind > 0, "绑定内容时完成块布局测高并缓存");
 

@@ -236,6 +236,28 @@ namespace SlideKeeper.Viewer.Tests
             TestAssert.True(barLarge.ButtonRect.Height >= 70, "大屏 1.25x 下底部大按钮等比放大 >= 70px");
             TestAssert.True(barLarge.LabelRect.Right < barLarge.ButtonRect.Left, "840px 窄窗 + 大屏 1.25x 下底部常驻条左右不重叠");
 
+            foreach (float scale in new[] { 1f, 1.25f, 1.5f, 2f })
+            {
+                foreach (int width in new[] { 580, 840, 1440 })
+                {
+                    var bar = AiSelectionBarLayoutHelper.ComputeLayoutMetrics(width, scale, 1.25f,
+                        (int)(220 * scale), 56, 32, (int)(170 * scale));
+                    TestAssert.True(bar.PickerRect.Left >= 0 && bar.PickerRect.Right < bar.ButtonRect.Left
+                        && bar.ButtonRect.Right <= width, "选页与解答按钮同时可达");
+                    TestAssert.True(bar.LabelRect.Width == 0 || bar.LabelRect.Right < bar.PickerRect.Left, "文件名不覆盖选页");
+                }
+            }
+            var restored = new AiPanelViewSnapshot { HeightRatio = .71, IsExpanded = true }.Clone();
+            TestAssert.True(restored.HeightRatio == .71 && restored.IsExpanded, "切换主题保留放大状态和原始高度");
+            var compact = AiPanelLayoutHelper.ComputePanelBounds(840, 600, .2, 355);
+            TestAssert.Equal(355, compact.Height, "拖动不能挤掉输入框与正文");
+            TestAssert.Equal(600, compact.Bottom, "调整高度保持底部对齐");
+            var full = AiPanelLayoutHelper.ComputePanelBounds(840, 600, .71, 355, true);
+            TestAssert.True(full.Top == 0 && full.Height == 600 && full.Width == 840, "放大充满客户区");
+            TestAssert.Equal(426, AiPanelLayoutHelper.ComputePanelBounds(840, 600, .71, 355).Height, "还原保留自定义高度");
+            TestAssert.Equal(230, AiPanelLayoutHelper.ComputePanelBounds(320, 230, .4, 355).Height, "小窗口不越界");
+            TestAssert.Equal(270, AiPanelLayoutHelper.PageStep(300), "键盘翻页保留 10% 上下文");
+
             // 2. 面板 52% 高度、选页行 >=72px、动作卡 >=88px 及字号下限
             AiLayoutRect panel1080 = AiPanelLayoutHelper.ComputePanelBounds(1920, 1080);
             TestAssert.True(panel1080.Height >= 540 && panel1080.Height <= 580, "1080p 下面板高度约为 52%（实际 " + panel1080.Height + "px）");
@@ -498,8 +520,10 @@ namespace SlideKeeper.Viewer.Tests
                         return 31;
                     }
 
-                    // 点开 AI 解答面板，等待后台提取完成
-                    form.AiAnswerPanelForTest.OpenForSlide(pptxItem);
+                    // 底栏直达选页，取消后保留首次选页列表。
+                    int pickerCalls = 0;
+                    form.AiAnswerPanelForTest.SetOpenPickerFuncForTest(req => { pickerCalls++; return null; });
+                    form.AiSelectionBarForTest.PickerButtonForTest.PerformClick();
                     DateTime deadline = DateTime.UtcNow.AddSeconds(10);
                     while (DateTime.UtcNow < deadline && form.AiAnswerPanelForTest.Logic.State == AiPanelState.Loading)
                     {
@@ -518,6 +542,30 @@ namespace SlideKeeper.Viewer.Tests
                         return 4;
                     }
 
+                    var answer = form.AiAnswerPanelForTest;
+                    TestAssert.Equal(1, pickerCalls, "底栏直达只弹出一次选页器");
+                    answer.PickerButtonForTest.PerformClick();
+                    TestAssert.Equal(2, pickerCalls, "首屏顶部入口可直接选页");
+                    answer.SetOpenPickerFuncForTest(null);
+                    int previousHeight = answer.Height;
+                    answer.ExpandButtonForTest.PerformClick();
+                    TestAssert.Equal(form.ClientSize.Height, answer.Height, "放大铺满窗口");
+                    answer.ExpandButtonForTest.PerformClick();
+                    TestAssert.Equal(previousHeight, answer.Height, "还原高度");
+                    // 直接派发上边缘拖动，验证使用屏幕坐标而不会在面板移动后反复跳动。
+                    var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                    var down = typeof(AiAnswerPanel).GetMethod("OnMouseDown", flags);
+                    var move = typeof(AiAnswerPanel).GetMethod("OnMouseMove", flags);
+                    var up = typeof(AiAnswerPanel).GetMethod("OnMouseUp", flags);
+                    down.Invoke(answer, new object[] { new MouseEventArgs(MouseButtons.Left, 1, 80, 5, 0) });
+                    move.Invoke(answer, new object[] { new MouseEventArgs(MouseButtons.Left, 0, 80, -35, 0) });
+                    move.Invoke(answer, new object[] { new MouseEventArgs(MouseButtons.Left, 0, 80, -15, 0) });
+                    up.Invoke(answer, new object[] { new MouseEventArgs(MouseButtons.Left, 1, 80, 5, 0) });
+                    TestAssert.Equal(previousHeight + 60, answer.Height, "连续拖动两次累计增加 60px");
+                    answer.ExpandButtonForTest.PerformClick();
+                    answer.ExpandButtonForTest.PerformClick();
+                    TestAssert.Equal(previousHeight + 60, answer.Height, "放大再还原回到拖动后的高度");
+                    TestAssert.False(answer.TryPageResult(Keys.PageDown), "选页时不拦截翻页");
                     SaveFormScreenshot(form, screenshotDir, "warm_pickpage.png");
 
                     form.AiAnswerPanelForTest.PageListForTest.EnsurePageVisible(16);
@@ -529,7 +577,7 @@ namespace SlideKeeper.Viewer.Tests
                     PumpEvents(5);
                     if (form.AiAnswerPanelForTest.Logic.State != AiPanelState.Actions
                         || form.AiAnswerPanelForTest.ScopeBarForTest.ScopeText != "正在问第 14 页"
-                        || !form.AiAnswerPanelForTest.ScopeBarForTest.ScopeButtonForTest.Visible)
+                        || !form.AiAnswerPanelForTest.PickerButtonForTest.Visible)
                     {
                         Console.WriteLine("XVFB_AI_FAIL: page 14 actions state mismatch");
                         return 5;
@@ -692,6 +740,11 @@ namespace SlideKeeper.Viewer.Tests
                     return clientBControlCheck;
                 }
 
+                if (TestAssert.FailedCount > 0)
+                {
+                    Console.WriteLine("XVFB_AI_FAIL: failed assertions=" + TestAssert.FailedCount);
+                    return 99;
+                }
                 Console.WriteLine("XVFB_AI_SMOKE_OK");
                 return 0;
             }
@@ -740,6 +793,33 @@ namespace SlideKeeper.Viewer.Tests
                 return 61;
             }
             SaveFormScreenshot(form, screenshotDir, skinPrefix + "_result_explain.png");
+
+            if (panel.Logic.HasPages)
+            {
+                TestAssert.True(panel.PickerButtonForTest.Visible, "回答中顶部选页按钮可见");
+                panel.ResultViewForTest.ScrollBodyToBottomForTest();
+                int savedY = panel.ResultViewForTest.BodyScrollOffsetForTest;
+                panel.InputBarForTest.DraftText = "保留草稿";
+                panel.SetOpenPickerFuncForTest(req => req.CurrentPageNumber);
+                panel.PickerButtonForTest.PerformClick();
+                panel.SetOpenPickerFuncForTest(req => 1);
+                panel.ConfirmPageChangeForTest = page => false;
+                panel.PickerButtonForTest.PerformClick();
+                panel.ConfirmPageChangeForTest = null;
+                panel.SetOpenPickerFuncForTest(null);
+                panel.ExpandButtonForTest.PerformClick();
+                SaveFormScreenshot(form, screenshotDir, skinPrefix + "_expanded.png");
+                panel.ExpandButtonForTest.PerformClick();
+                TestAssert.Equal(savedY, panel.ResultViewForTest.BodyScrollOffsetForTest, "取消切页和放大还原后阅读位置不变");
+                TestAssert.Equal("保留草稿", panel.InputBarForTest.DraftText, "切页取消和放大还原后保留问题");
+                TestAssert.Equal(1, panel.Logic.CompletedTurnCount, "原对话未被清除");
+                panel.InputBarForTest.FocusInputForTest();
+                TestAssert.False(panel.TryPageResult(Keys.PageUp), "输入焦点下不抢快捷键");
+                panel.DefocusInput();
+                panel.InputBarForTest.DraftText = "";
+                TestAssert.True(panel.TryPageResult(Keys.PageUp), "回答中可以上翻");
+                TestAssert.True(panel.TryPageResult(Keys.PageDown), "回答中可以下翻");
+            }
 
             // 追问：举个例子
             panel.RequestFollowUpFromUi(AiFollowUpVariants.Example);

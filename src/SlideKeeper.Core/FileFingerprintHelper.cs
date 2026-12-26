@@ -211,7 +211,21 @@ namespace SlideKeeper.Core
         /// </summary>
         public static bool FindDuplicateInLibrary(string libraryRoot, string srcFilePath, out string matchedDestPath)
         {
+            SourceFileSnapshot unusedSnapshot;
+            return FindDuplicateInLibrary(libraryRoot, srcFilePath, out matchedDestPath, out unusedSnapshot);
+        }
+
+        /// <summary>
+        /// 先从索引（或无索引时回退库目录磁盘）筛出同 SizeBytes 候选，抽样指纹命中后再经全量内容确认，并记录判重哈希时的源文件大小与修改时间快照。
+        /// </summary>
+        public static bool FindDuplicateInLibrary(
+            string libraryRoot,
+            string srcFilePath,
+            out string matchedDestPath,
+            out SourceFileSnapshot sourceSnapshotAtHash)
+        {
             matchedDestPath = null;
+            sourceSnapshotAtHash = null;
             if (string.IsNullOrWhiteSpace(libraryRoot) || string.IsNullOrWhiteSpace(srcFilePath))
             {
                 return false;
@@ -225,13 +239,20 @@ namespace SlideKeeper.Core
                 {
                     return false;
                 }
+
+                sourceSnapshotAtHash = new SourceFileSnapshot
+                {
+                    SizeBytes = srcInfo.Length,
+                    LastWriteTimeUtc = srcInfo.LastWriteTimeUtc
+                };
             }
             catch
             {
+                sourceSnapshotAtHash = null;
                 return false;
             }
 
-            long srcSize = srcInfo.Length;
+            long srcSize = sourceSnapshotAtHash.SizeBytes;
             string normalizedSrc = TryNormalizeFullPath(srcFilePath);
 
             List<string> candidates = LibraryIndexManager.FindCandidatePathsBySize(libraryRoot, srcSize);

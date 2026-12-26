@@ -71,6 +71,10 @@ namespace SlideKeeper.Viewer.Tests
             RunGroup("30. v2.1.1 修复6 回归：未满轮挂起恢复保留会话（防误触不被满轮新开误伤）", AiFix6SessionTests.RunAll);
             RunGroup("31. v2.1.1 修复9：放映回退默认打开的提示判定与批量汇总注明", LaunchFallbackFix9Tests.RunAll);
             RunGroup("32. v1.6.4 自定义 AI：预设/设置存取/直连提供者/测试连接/缓存来源隔离/工厂装配", AiByokV164Tests.RunAll);
+            RunGroup("33. 缩略图选页墙 阶段1-3：缓存/COM导出/协调器与选页界面三件套布局/LRU/双皮肤可达性", AiThumbnailPickerTests.RunAll);
+            RunGroup("34. v2.1.6 单2：确认只搬当批（预览后新增不动）与设置投递目录 UI/配置契约", Test34_V216Task2DriveSweepBatchConfirmAndAutoArchiveSettings);
+            RunGroup("35. v2.1.6 单3：改科合并判重走回收区、连环撤销与设置撤销提示/过期反馈", DedupeRecycleViewerTests.RunAll);
+            RunGroup("36. v2.1.6 单4：AI Key DPAPI 存放、旧明文迁移清备份、加密失败不落明文", AiCustomSettingsDpapiTests.RunAll);
 
             Console.WriteLine();
             Console.WriteLine(string.Format(
@@ -2043,7 +2047,7 @@ namespace SlideKeeper.Viewer.Tests
                 TestAssert.Equal(1, confirmRes.SkippedMissingCount, "已消失文件安全跳过");
                 TestAssert.False(DriveSweepBannerPanel.ShouldShowBanner(loaded.Config, DriveSweepPreviewManager.TryLoadPreview(libRoot)), "确认搬运后横幅条件为 false");
                 TestAssert.False(File.Exists(candidate1), "原路径文件已安全移入课件库");
-                TestAssert.True(ConfigManager.LoadOrCreateDefaults(cfgDir).Config.DriveSweepConfirmed, "确认搬运后持久化 DriveSweepConfirmed=true");
+                TestAssert.False(ConfigManager.LoadOrCreateDefaults(cfgDir).Config.DriveSweepConfirmed, "确认搬运后保持 DriveSweepConfirmed=false（不再开启静默全盘自动搬运）");
 
                 // 4. SettingsDialog 撤销行描述与撤销执行（将刚搬运的文件还原至 DriveD）
                 string beforeUndoDesc = SettingsDialog.BuildUndoRowDescription(libRoot);
@@ -2371,7 +2375,7 @@ namespace SlideKeeper.Viewer.Tests
                 TestAssert.True(completedResult != null && completedResult.Completed, "既有 DriveSweepConfirmResult.Completed 语义不变");
                 TestAssert.Equal(1, completedResult.MovedCount, "既有 MovedCount == 1 断言保持");
                 TestAssert.Equal(1, completedResult.SkippedMissingCount, "既有 SkippedMissingCount == 1 断言保持");
-                TestAssert.True(ConfigManager.LoadOrCreateDefaults(cfgDir).Config.DriveSweepConfirmed, "确认后已持久化 DriveSweepConfirmed=true");
+                TestAssert.False(ConfigManager.LoadOrCreateDefaults(cfgDir).Config.DriveSweepConfirmed, "确认后配置保持 DriveSweepConfirmed=false");
                 TestAssert.True(DriveSweepPreviewManager.TryLoadPreview(libRoot) == null, "确认后已清理预览文件");
 
                 // 2. 后台抛异常分支：重置 IsRunning、恢复 UI 忙态并透传异常给 UI 完成回调
@@ -2532,6 +2536,133 @@ namespace SlideKeeper.Viewer.Tests
             }
         }
 
+        private static void Test34_V216Task2DriveSweepBatchConfirmAndAutoArchiveSettings()
+        {
+            string tempDir = CreateTempSubDir("v216_task2_viewer");
+            string prevScale = FontManager.CurrentUiScaleName;
+            try
+            {
+                string libRoot = Path.Combine(tempDir, "Lib");
+                string cfgDir = Path.Combine(libRoot, "_Config");
+                string srcDrive = Path.Combine(tempDir, "DriveD");
+                Directory.CreateDirectory(cfgDir);
+                Directory.CreateDirectory(srcDrive);
+
+                // 1. 旧配置 DriveSweepConfirmed=true 且缺 AutoArchiveFolders：ViewerConfigLoader 加载迁移
+                string legacyCfgPath = Path.Combine(cfgDir, ConfigManager.ConfigFileName);
+                File.WriteAllText(
+                    legacyCfgPath,
+                    "{\"LibraryRoot\":\"" + libRoot.Replace("\\", "\\\\") + "\",\"MaxFileSizeMB\":120,\"DriveSweepConfirmed\":true,\"SkinTheme\":\"WarmPaper\"}",
+                    new UTF8Encoding(false));
+
+                ViewerConfiguration loaded = ViewerConfigLoader.Load(libRoot);
+                TestAssert.False(loaded.AppConfig.DriveSweepConfirmed, "Viewer 加载旧配置后 DriveSweepConfirmed 被清为 false");
+                TestAssert.True(loaded.AppConfig.AutoArchiveFolders != null && loaded.AppConfig.AutoArchiveFolders.Count == 0, "Viewer 加载旧配置后 AutoArchiveFolders 默认为空列表");
+                TestAssert.Equal(120, loaded.AppConfig.MaxFileSizeMB, "Viewer 加载迁移保留 MaxFileSizeMB=120");
+                TestAssert.Equal(AppConfig.SkinThemeWarmPaper, loaded.AppConfig.SkinTheme, "Viewer 加载迁移保留 SkinTheme=WarmPaper");
+
+                // 2. 确认只搬预览清单内的当批文件，预览生成之后新增的同类有效课件原地不动
+                string batchFile = Path.Combine(srcDrive, "高二化学氧化还原.pptx");
+                WriteDummyFile(batchFile, 1024, 0x51);
+                var now = new DateTime(2026, 12, 12, 11, 0, 0);
+                TestAssert.True(
+                    DriveSweepPreviewManager.SavePreview(
+                        libRoot,
+                        new List<DriveSweepPreviewEntry>
+                        {
+                            new DriveSweepPreviewEntry { SourcePath = batchFile, Subject = "化学", SizeBytes = 1024 }
+                        },
+                        now),
+                    "保存单批预览成功");
+
+                // 预览保存之后在同盘新增另一份学科明确课件
+                string postPreviewFile = Path.Combine(srcDrive, "高二数学圆锥曲线.pptx");
+                WriteDummyFile(postPreviewFile, 2048, 0x52);
+
+                // 即使传入对象的 DriveSweepConfirmed 为 true，只要有未忽略预览，横幅依然展示
+                var staleCfg = new AppConfig { DriveSweepConfirmed = true };
+                TestAssert.True(
+                    DriveSweepBannerPanel.ShouldShowBanner(staleCfg, DriveSweepPreviewManager.TryLoadPreview(libRoot)),
+                    "存在未忽略预览时 ShouldShowBanner 不再受 DriveSweepConfirmed 屏蔽");
+
+                DriveSweepConfirmResult batchConfirm = DriveSweepPreviewManager.ExecuteConfirmedPreview(
+                    libRoot,
+                    loaded.AppConfig,
+                    loaded.RulesConfig,
+                    now);
+                TestAssert.True(batchConfirm.Completed, "确认搬运完成");
+                TestAssert.Equal(1, batchConfirm.MovedCount, "仅搬运当批预览内的 1 份课件");
+                TestAssert.False(File.Exists(batchFile), "当批预览文件已安全移入课件库");
+                TestAssert.True(File.Exists(postPreviewFile), "预览后新增的同类文件未被带走，保留原地");
+                TestAssert.False(loaded.AppConfig.DriveSweepConfirmed, "确认搬运后内存 DriveSweepConfirmed=false");
+                TestAssert.False(ConfigManager.LoadOrCreateDefaults(cfgDir).Config.DriveSweepConfirmed, "确认搬运后磁盘 DriveSweepConfirmed=false");
+                TestAssert.False(
+                    DriveSweepBannerPanel.ShouldShowBanner(loaded.AppConfig, DriveSweepPreviewManager.TryLoadPreview(libRoot)),
+                    "确认清空预览后横幅不再显示");
+
+                // 空清单确认返回中性完成提示，不提「已开启后续全盘自动扫描」
+                DriveSweepConfirmResult emptyConfirm = DriveSweepPreviewManager.ExecuteConfirmedPreview(
+                    libRoot,
+                    loaded.AppConfig,
+                    loaded.RulesConfig,
+                    now);
+                TestAssert.True(emptyConfirm.Completed, "空清单确认完成");
+                TestAssert.False(emptyConfirm.SummaryMessage.Contains("自动扫描"), "空清单提示为中性文案（不含自动扫描字样）");
+
+                // 3. AutoArchiveFolders 保存回配置往返 + 排除判定校验
+                string dropA = Path.Combine(tempDir, "DropA");
+                string dropB = Path.Combine(tempDir, "DropB");
+                string wxDrop = Path.Combine(tempDir, "WeChat Files", "wx_u1", "FileStorage");
+                Directory.CreateDirectory(dropA);
+                Directory.CreateDirectory(dropB);
+                Directory.CreateDirectory(wxDrop);
+
+                loaded.AppConfig.AutoArchiveFolders = new List<string> { dropA, dropB };
+                TestAssert.True(ViewerConfigLoader.TrySaveConfigIfDirectoryExists(libRoot, loaded.AppConfig), "ViewerConfigLoader 保存 AutoArchiveFolders 成功");
+                ViewerConfiguration reloadedCfg = ViewerConfigLoader.Load(libRoot);
+                TestAssert.Equal(2, reloadedCfg.AppConfig.AutoArchiveFolders.Count, "重新加载配置保留 2 个投递目录");
+                TestAssert.Equal(dropA, reloadedCfg.AppConfig.AutoArchiveFolders[0], "第 1 个投递目录往返一致");
+                TestAssert.Equal(dropB, reloadedCfg.AppConfig.AutoArchiveFolders[1], "第 2 个投递目录往返一致");
+                TestAssert.Equal(120, reloadedCfg.AppConfig.MaxFileSizeMB, "保存投递目录不丢失其他配置字段");
+
+                List<string> viewerExcluded = AutoArchiveExclusionHelper.BuildAutoArchiveExcludedSubtrees(
+                    libRoot,
+                    Path.Combine(tempDir, "AppDir"),
+                    Path.Combine(tempDir, "EmptyDocs"),
+                    reloadedCfg.AppConfig.WatchPaths);
+                string exclReason;
+                TestAssert.True(AutoArchiveExclusionHelper.IsExcludedAutoArchiveFolder(wxDrop, viewerExcluded, out exclReason), "设置排除校验拦截微信存储目录");
+                TestAssert.True(AutoArchiveExclusionHelper.IsExcludedAutoArchiveFolder(libRoot, viewerExcluded, out exclReason), "设置排除校验拦截课件库根目录");
+                TestAssert.False(AutoArchiveExclusionHelper.IsExcludedAutoArchiveFolder(dropA, viewerExcluded, out exclReason), "设置排除校验放行合法投递目录");
+
+                // 4. SettingsDialog & MainForm 无头结构反射与字号合规校验
+                Type dlgType = typeof(SettingsDialog);
+                FieldInfo folderListField = dlgType.GetField("_folderListBox", BindingFlags.Instance | BindingFlags.NonPublic);
+                FieldInfo addBtnField = dlgType.GetField("_addFolderButton", BindingFlags.Instance | BindingFlags.NonPublic);
+                FieldInfo removeBtnField = dlgType.GetField("_removeFolderButton", BindingFlags.Instance | BindingFlags.NonPublic);
+                FieldInfo contentPanelField = dlgType.GetField("_contentPanel", BindingFlags.Instance | BindingFlags.NonPublic);
+                FieldInfo actionBtnFontField = dlgType.GetField("_actionButtonFont", BindingFlags.Instance | BindingFlags.NonPublic);
+                TestAssert.True(folderListField != null && folderListField.FieldType == typeof(ListBox), "SettingsDialog 包含投递目录 ListBox");
+                TestAssert.True(addBtnField != null && addBtnField.FieldType == typeof(CapsuleButton), "SettingsDialog 包含「添加」CapsuleButton");
+                TestAssert.True(removeBtnField != null && removeBtnField.FieldType == typeof(CapsuleButton), "SettingsDialog 包含「移除」CapsuleButton");
+                TestAssert.True(contentPanelField != null && contentPanelField.FieldType == typeof(Panel), "SettingsDialog 包含可滚动内容区容器");
+                TestAssert.True(actionBtnFontField != null, "SettingsDialog 包含 _actionButtonFont");
+
+                PropertyInfo changedCbProp = typeof(MainForm).GetProperty("AutoArchiveFoldersChangedCallback", BindingFlags.Instance | BindingFlags.Public);
+                TestAssert.True(changedCbProp != null && changedCbProp.PropertyType == typeof(Action<List<string>>), "MainForm 暴露 AutoArchiveFoldersChangedCallback 属性");
+
+                FontManager.SetUiScale(AppConfig.FontScaleStandard);
+                TestAssert.True(FontManager.ScalePointSize(20F) >= 20F, "标准档操作按钮逻辑字号 >= 20pt");
+                FontManager.SetUiScale(AppConfig.FontScaleLarge);
+                TestAssert.True(FontManager.ScalePointSize(20F) >= 25F, "大屏档操作按钮字号随字号档等比放大至 >= 25pt");
+            }
+            finally
+            {
+                FontManager.SetUiScale(prevScale);
+                TryDeleteDirectory(tempDir);
+            }
+        }
+
         private static int RunXvfbSmoke()
         {
             string tempDir = CreateTempSubDir("v161_xvfb_smoke");
@@ -2610,6 +2741,89 @@ namespace SlideKeeper.Viewer.Tests
                             ", bannerVisible=" + form.DriveSweepBannerForTest.Visible +
                             ", srcExists=" + File.Exists(candidate));
                         return 5;
+                    }
+
+                    // 验证 SettingsDialog 双皮肤 + 标准/大屏字号 + 投递目录添加/排除/移除（真实窗口句柄）
+                    string prevSmokeTheme = ThemeManager.Current.Name;
+                    string prevSmokeScale = FontManager.CurrentUiScaleName;
+                    try
+                    {
+                        string smokeDrop = Path.Combine(tempDir, "SmokeDrop");
+                        string smokeWx = Path.Combine(tempDir, "WeChat Files", "wx_smoke");
+                        Directory.CreateDirectory(smokeDrop);
+                        Directory.CreateDirectory(smokeWx);
+
+                        string[] themes = { AppConfig.SkinThemeTeal, AppConfig.SkinThemeWarmPaper };
+                        string[] scales = { AppConfig.FontScaleStandard, AppConfig.FontScaleLarge };
+                        for (int t = 0; t < themes.Length; t++)
+                        {
+                            for (int s = 0; s < scales.Length; s++)
+                            {
+                                ThemeManager.ApplyTheme(themes[t]);
+                                FontManager.SetUiScale(scales[s]);
+
+                                List<string> savedFolders = new List<string>();
+                                using (var dlg = new SettingsDialog(
+                                    () => false,
+                                    enabled => new SettingToggleResult { Success = true, EffectiveState = enabled, Message = "ok" },
+                                    () => true,
+                                    enabled => new SettingToggleResult { Success = true, EffectiveState = enabled, Message = "ok" },
+                                    libRoot,
+                                    () => { },
+                                    () => new UndoArchiveResult { Success = true, Message = "ok" },
+                                    themes[t],
+                                    _ => { },
+                                    savedFolders,
+                                    folders =>
+                                    {
+                                        savedFolders = new List<string>(folders);
+                                        return new SettingSaveResult { Success = true, Message = string.Empty };
+                                    }))
+                                {
+                                    dlg.Show();
+                                    Application.DoEvents();
+
+                                    float minExpectedPt = string.Equals(scales[s], AppConfig.FontScaleLarge, StringComparison.Ordinal) ? 24.5f : 19.5f;
+                                    if (dlg.AddAutoArchiveFolderButtonForTest == null
+                                        || dlg.RemoveAutoArchiveFolderButtonForTest == null
+                                        || dlg.AutoArchiveFolderListBoxForTest == null
+                                        || dlg.AddAutoArchiveFolderButtonForTest.Font.SizeInPoints < minExpectedPt
+                                        || dlg.RemoveAutoArchiveFolderButtonForTest.Font.SizeInPoints < minExpectedPt
+                                        || dlg.AutoArchiveSectionTopForTest <= 0)
+                                    {
+                                        Console.WriteLine("XVFB_SMOKE_FAIL: SettingsDialog auto-archive controls or font invalid for " + themes[t] + "/" + scales[s]);
+                                        return 6;
+                                    }
+
+                                    if (dlg.AddAutoArchiveFolderForTest(smokeWx))
+                                    {
+                                        Console.WriteLine("XVFB_SMOKE_FAIL: SettingsDialog allowed excluded WeChat folder");
+                                        return 7;
+                                    }
+
+                                    if (!dlg.AddAutoArchiveFolderForTest(smokeDrop)
+                                        || dlg.AutoArchiveFoldersForTest.Count != 1
+                                        || savedFolders.Count != 1)
+                                    {
+                                        Console.WriteLine("XVFB_SMOKE_FAIL: SettingsDialog add valid folder failed");
+                                        return 8;
+                                    }
+
+                                    if (!dlg.RemoveSelectedAutoArchiveFolderForTest()
+                                        || dlg.AutoArchiveFoldersForTest.Count != 0
+                                        || savedFolders.Count != 0)
+                                    {
+                                        Console.WriteLine("XVFB_SMOKE_FAIL: SettingsDialog remove folder failed");
+                                        return 9;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        FontManager.SetUiScale(prevSmokeScale);
+                        ThemeManager.ApplyTheme(prevSmokeTheme);
                     }
 
                     Console.WriteLine(

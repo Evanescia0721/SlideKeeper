@@ -314,7 +314,9 @@ namespace SlideKeeper.Core
 
         public static string ResolveUniqueDestination(string destDir, string fileName, long srcSize)
         {
-            return ResolveUniqueDestinationCore(destDir, fileName, srcSize, null);
+            string unusedDupPath;
+            SourceFileSnapshot unusedSnapshot;
+            return ResolveUniqueDestinationCore(destDir, fileName, srcSize, null, out unusedDupPath, out unusedSnapshot);
         }
 
         /// <summary>
@@ -323,11 +325,41 @@ namespace SlideKeeper.Core
         /// </summary>
         public static string ResolveUniqueDestination(string destDir, string fileName, long srcSize, string srcFilePath)
         {
-            return ResolveUniqueDestinationCore(destDir, fileName, srcSize, srcFilePath);
+            string unusedDupPath;
+            SourceFileSnapshot unusedSnapshot;
+            return ResolveUniqueDestinationCore(destDir, fileName, srcSize, srcFilePath, out unusedDupPath, out unusedSnapshot);
         }
 
-        private static string ResolveUniqueDestinationCore(string destDir, string fileName, long srcSize, string srcFilePath)
+        /// <summary>
+        /// 解析不冲突的目标路径，并在判重命中时返回库内重复目标路径及判重哈希时刻的源文件快照。
+        /// </summary>
+        public static string ResolveUniqueDestination(
+            string destDir,
+            string fileName,
+            long srcSize,
+            string srcFilePath,
+            out string matchedDuplicatePath,
+            out SourceFileSnapshot sourceSnapshotAtHash)
         {
+            return ResolveUniqueDestinationCore(
+                destDir,
+                fileName,
+                srcSize,
+                srcFilePath,
+                out matchedDuplicatePath,
+                out sourceSnapshotAtHash);
+        }
+
+        private static string ResolveUniqueDestinationCore(
+            string destDir,
+            string fileName,
+            long srcSize,
+            string srcFilePath,
+            out string matchedDuplicatePath,
+            out SourceFileSnapshot sourceSnapshotAtHash)
+        {
+            matchedDuplicatePath = null;
+            sourceSnapshotAtHash = null;
             if (string.IsNullOrWhiteSpace(destDir) || string.IsNullOrWhiteSpace(fileName))
             {
                 return null;
@@ -341,8 +373,19 @@ namespace SlideKeeper.Core
                 return primaryPath;
             }
 
-            if (IsDuplicateTargetFile(primaryPath, srcSize, srcFilePath))
+            long effectiveSize = srcSize;
+            if (!string.IsNullOrWhiteSpace(srcFilePath))
             {
+                DedupeRecycleManager.TryCaptureSourceSnapshot(srcFilePath, out sourceSnapshotAtHash);
+                if (sourceSnapshotAtHash != null)
+                {
+                    effectiveSize = sourceSnapshotAtHash.SizeBytes;
+                }
+            }
+
+            if (IsDuplicateTargetFile(primaryPath, effectiveSize, srcFilePath))
+            {
+                matchedDuplicatePath = primaryPath;
                 return null;
             }
 
@@ -358,8 +401,9 @@ namespace SlideKeeper.Core
                     return candidate;
                 }
 
-                if (!string.IsNullOrWhiteSpace(srcFilePath) && IsDuplicateTargetFile(candidate, srcSize, srcFilePath))
+                if (!string.IsNullOrWhiteSpace(srcFilePath) && IsDuplicateTargetFile(candidate, effectiveSize, srcFilePath))
                 {
+                    matchedDuplicatePath = candidate;
                     return null;
                 }
             }

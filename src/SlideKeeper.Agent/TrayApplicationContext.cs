@@ -88,7 +88,6 @@ namespace SlideKeeper.Agent
         {
             _serviceHost.SweepDesktopNow();
             _serviceHost.SweepUserFoldersNow();
-            _serviceHost.SweepDrivesNow();
         }
 
         private void OnTogglePauseClicked(object sender, EventArgs e)

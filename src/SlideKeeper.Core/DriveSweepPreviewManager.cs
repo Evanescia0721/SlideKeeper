@@ -49,7 +49,8 @@ namespace SlideKeeper.Core
                     Version = DriveSweepPreviewDocument.CurrentVersion,
                     GeneratedAt = LibraryIndexManager.FormatTimestamp(now),
                     Dismissed = false,
-                    Items = new List<DriveSweepPreviewEntry>(items)
+                    Items = new List<DriveSweepPreviewEntry>(items),
+                    BatchId = Guid.NewGuid().ToString("N")
                 };
 
                 return SaveDocumentLocked(trimmedRoot, doc);
@@ -65,23 +66,28 @@ namespace SlideKeeper.Core
 
             lock (SyncRoot)
             {
-                string previewPath = GetPreviewPath(libraryRoot.Trim());
-                if (!File.Exists(previewPath))
-                {
-                    return null;
-                }
-
-                if (!JsonFileHelper.TryReadJson(previewPath, out DriveSweepPreviewDocument doc) ||
-                    doc == null ||
-                    doc.Version != DriveSweepPreviewDocument.CurrentVersion ||
-                    doc.Items == null ||
-                    doc.Items.Count == 0)
-                {
-                    return null;
-                }
-
-                return doc;
+                return TryLoadPreviewLocked(libraryRoot.Trim());
             }
+        }
+
+        private static DriveSweepPreviewDocument TryLoadPreviewLocked(string trimmedRoot)
+        {
+            string previewPath = GetPreviewPath(trimmedRoot);
+            if (!File.Exists(previewPath))
+            {
+                return null;
+            }
+
+            if (!JsonFileHelper.TryReadJson(previewPath, out DriveSweepPreviewDocument doc) ||
+                doc == null ||
+                doc.Version != DriveSweepPreviewDocument.CurrentVersion ||
+                doc.Items == null ||
+                doc.Items.Count == 0)
+            {
+                return null;
+            }
+
+            return doc;
         }
 
         public static bool ClearPreview(string libraryRoot)
@@ -98,6 +104,12 @@ namespace SlideKeeper.Core
         }
 
         public static bool DismissPreview(string libraryRoot)
+        {
+            return DismissPreview(libraryRoot, null);
+        }
+
+        // 忽略只作用于用户实际看到的那一批：磁盘上已是新批次时不碰它，返回 false 表示未忽略当前预览。
+        public static bool DismissPreview(string libraryRoot, DriveSweepPreviewDocument displayedDoc)
         {
             if (string.IsNullOrWhiteSpace(libraryRoot))
             {
@@ -121,9 +133,64 @@ namespace SlideKeeper.Core
                     return ClearPreviewLocked(trimmedRoot);
                 }
 
+                if (displayedDoc != null && !IsSameBatch(doc, displayedDoc))
+                {
+                    return false;
+                }
+
                 doc.Dismissed = true;
                 return SaveDocumentLocked(trimmedRoot, doc);
             }
+        }
+
+        internal static bool IsSameBatch(DriveSweepPreviewDocument a, DriveSweepPreviewDocument b)
+        {
+            if (a == null || b == null)
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(a.BatchId) && !string.IsNullOrWhiteSpace(b.BatchId))
+            {
+                return string.Equals(a.BatchId.Trim(), b.BatchId.Trim(), StringComparison.Ordinal);
+            }
+
+            // 旧版预览文件无 BatchId：按生成时间 + 条目序列（路径/大小/学科）严格比对兜底
+            if (!string.Equals(a.GeneratedAt ?? string.Empty, b.GeneratedAt ?? string.Empty, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            List<DriveSweepPreviewEntry> itemsA = a.Items ?? new List<DriveSweepPreviewEntry>();
+            List<DriveSweepPreviewEntry> itemsB = b.Items ?? new List<DriveSweepPreviewEntry>();
+            if (itemsA.Count != itemsB.Count)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < itemsA.Count; i++)
+            {
+                DriveSweepPreviewEntry ea = itemsA[i];
+                DriveSweepPreviewEntry eb = itemsB[i];
+                if (ea == null || eb == null)
+                {
+                    if (ea != eb)
+                    {
+                        return false;
+                    }
+
+                    continue;
+                }
+
+                if (!string.Equals(ea.SourcePath ?? string.Empty, eb.SourcePath ?? string.Empty, StringComparison.OrdinalIgnoreCase)
+                    || ea.SizeBytes != eb.SizeBytes
+                    || !string.Equals(ea.Subject ?? string.Empty, eb.Subject ?? string.Empty, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         public static List<DriveSweepSubjectGroup> SummarizeBySubject(DriveSweepPreviewDocument doc)
@@ -183,6 +250,21 @@ namespace SlideKeeper.Core
             DateTime now,
             Action<string> log = null)
         {
+            return ExecuteConfirmedPreview(libraryRoot, appConfig, rulesConfig, now, null, log);
+        }
+
+        // 绑定用户实际确认的那一批：confirmedDoc 为展示给用户的快照时，只处理快照内的文件；
+        // 磁盘上若已被扫描写入新批次，新批次原样保留待下次确认，绝不误搬、误清。
+        // confirmedDoc 为 null（旧调用）时在同一临界区内认领当前批次：先清预览文件再执行，
+        // 执行期间扫描写入的新批次同样保留。
+        public static DriveSweepConfirmResult ExecuteConfirmedPreview(
+            string libraryRoot,
+            AppConfig appConfig,
+            RulesConfig rulesConfig,
+            DateTime now,
+            DriveSweepPreviewDocument confirmedDoc,
+            Action<string> log = null)
+        {
             var result = new DriveSweepConfirmResult();
             if (string.IsNullOrWhiteSpace(libraryRoot) || appConfig == null)
             {
@@ -191,14 +273,37 @@ namespace SlideKeeper.Core
             }
 
             string trimmedRoot = libraryRoot.Trim();
-            DriveSweepPreviewDocument doc = TryLoadPreview(trimmedRoot);
+            DriveSweepPreviewDocument doc;
+            lock (SyncRoot)
+            {
+                DriveSweepPreviewDocument current = TryLoadPreviewLocked(trimmedRoot);
+                if (confirmedDoc != null)
+                {
+                    doc = confirmedDoc;
+                    if (current != null && IsSameBatch(current, confirmedDoc))
+                    {
+                        ClearPreviewLocked(trimmedRoot);
+                    }
+                }
+                else
+                {
+                    doc = current;
+                    if (doc != null && doc.Items != null && doc.Items.Count > 0)
+                    {
+                        ClearPreviewLocked(trimmedRoot);
+                    }
+                }
+            }
+
             if (doc == null || doc.Items == null || doc.Items.Count == 0)
             {
-                appConfig.DriveSweepConfirmed = true;
-                SaveConfirmedConfig(trimmedRoot, appConfig);
-                ClearPreview(trimmedRoot);
+                if (confirmedDoc == null)
+                {
+                    ClearPreview(trimmedRoot);
+                }
+
                 result.Completed = true;
-                result.SummaryMessage = "待确认列表为空，已开启后续全盘自动扫描。";
+                result.SummaryMessage = "待确认列表为空，本次无需整理。";
                 return result;
             }
 
@@ -215,6 +320,11 @@ namespace SlideKeeper.Core
                 }
 
                 string srcPath = entry.SourcePath.Trim();
+                if (SkipProtectedChatSource(srcPath, appConfig, result, log))
+                {
+                    continue;
+                }
+
                 FileInfo srcInfo;
                 try
                 {
@@ -244,20 +354,26 @@ namespace SlideKeeper.Core
                     continue;
                 }
 
-                if (FileFingerprintHelper.FindDuplicateInLibrary(trimmedRoot, srcPath, out string duplicateDest))
+                if (FileFingerprintHelper.FindDuplicateInLibrary(trimmedRoot, srcPath, out string duplicateDest, out SourceFileSnapshot dupSnapshot))
                 {
-                    try
+                    if (SkipProtectedChatSource(srcPath, appConfig, result, log))
                     {
-                        FileSafetyHelper.DeleteFileClearingReadOnly(srcPath);
-                        result.DeduplicatedCount++;
-                        log?.Invoke("预览确认发现指纹重复，已删除重复源文件: " + srcPath + " (库中已有: " + duplicateDest + ")");
-                    }
-                    catch (Exception ex)
-                    {
-                        result.FailedCount++;
-                        log?.Invoke("预览确认删除重复源文件失败: " + srcPath + " -> " + ex.Message);
+                        continue;
                     }
 
+                    string dupSubject = string.IsNullOrWhiteSpace(entry.Subject)
+                        ? DedupeRecycleManager.ExtractSubjectFromLibraryPath(trimmedRoot, duplicateDest)
+                        : entry.Subject.Trim();
+                    HandleDeduplicateToRecycle(
+                        trimmedRoot,
+                        srcPath,
+                        duplicateDest,
+                        dupSubject,
+                        dupSnapshot,
+                        now,
+                        "预览确认发现指纹重复",
+                        result,
+                        log);
                     continue;
                 }
 
@@ -292,21 +408,30 @@ namespace SlideKeeper.Core
                     continue;
                 }
 
-                string uniqueDestPath = FileSafetyHelper.ResolveUniqueDestination(destDir, plannedFileName, srcInfo.Length, srcPath);
+                string uniqueDestPath = FileSafetyHelper.ResolveUniqueDestination(
+                    destDir,
+                    plannedFileName,
+                    srcInfo.Length,
+                    srcPath,
+                    out string matchedDupPath,
+                    out SourceFileSnapshot samePathSnapshot);
+                if (SkipProtectedChatSource(srcPath, appConfig, result, log))
+                {
+                    continue;
+                }
+
                 if (uniqueDestPath == null)
                 {
-                    try
-                    {
-                        FileSafetyHelper.DeleteFileClearingReadOnly(srcPath);
-                        result.DeduplicatedCount++;
-                        log?.Invoke("预览确认同路径指纹重复，已删除重复源文件: " + srcPath);
-                    }
-                    catch (Exception ex)
-                    {
-                        result.FailedCount++;
-                        log?.Invoke("预览确认删除重复文件失败: " + srcPath + " -> " + ex.Message);
-                    }
-
+                    HandleDeduplicateToRecycle(
+                        trimmedRoot,
+                        srcPath,
+                        matchedDupPath ?? plannedDestPath,
+                        subject,
+                        samePathSnapshot,
+                        now,
+                        "预览确认同路径指纹重复",
+                        result,
+                        log);
                     continue;
                 }
 
@@ -352,30 +477,75 @@ namespace SlideKeeper.Core
                 log?.Invoke("预览确认归档成功: " + srcPath + " -> " + uniqueDestPath);
             }
 
-            appConfig.DriveSweepConfirmed = true;
-            SaveConfirmedConfig(trimmedRoot, appConfig);
-            ClearPreview(trimmedRoot);
+            // 不在此清预览：认领时已清掉确认批次；执行期间扫描写入的新批次必须保留待确认。
 
             result.Completed = true;
             result.SummaryMessage = string.Format(
-                "已归档 {0} 份课件（重复清理 {1}，失效/变更跳过 {2}，失败 {3}）。",
+                "已归档 {0} 份课件（重复清理 {1}，失效/变更跳过 {2}，聊天原件保护跳过 {3}，失败 {4}）。",
                 result.MovedCount,
                 result.DeduplicatedCount,
                 result.SkippedMissingCount + result.SkippedChangedCount,
+                result.SkippedProtectedCount,
                 result.FailedCount);
             return result;
         }
 
-        private static void SaveConfirmedConfig(string libraryRoot, AppConfig appConfig)
+        private static bool SkipProtectedChatSource(string srcPath, AppConfig appConfig, DriveSweepConfirmResult result, Action<string> log)
         {
-            try
+            if (!ChatSourceGuard.IsProtected(srcPath, appConfig))
             {
-                string cfgDir = Path.Combine(libraryRoot, "_Config");
-                ConfigManager.SaveAppConfig(cfgDir, appConfig);
+                return false;
             }
-            catch
+
+            result.SkippedProtectedCount++;
+            log?.Invoke("预览确认跳过（QQ/微信原件保护）: " + srcPath);
+            return true;
+        }
+
+        private static void HandleDeduplicateToRecycle(
+            string libraryRoot,
+            string srcPath,
+            string duplicateLibraryPath,
+            string subject,
+            SourceFileSnapshot snapshotAtHash,
+            DateTime now,
+            string successTag,
+            DriveSweepConfirmResult result,
+            Action<string> log)
+        {
+            DedupeRecycleManager.PurgeExpired(libraryRoot, now, DedupeRecycleManager.DefaultRetentionDays, log);
+            DedupeRecycleResult recycleRes = DedupeRecycleManager.MoveDuplicateToRecycle(
+                libraryRoot,
+                srcPath,
+                duplicateLibraryPath,
+                subject,
+                snapshotAtHash,
+                now,
+                log);
+
+            if (recycleRes.Outcome == DedupeRecycleOutcome.Recycled)
             {
+                result.DeduplicatedCount++;
+                log?.Invoke(successTag + "，已将重复源文件移入回收区: " + srcPath + " -> " + recycleRes.RecyclePath + " (库中已有: " + duplicateLibraryPath + ")");
+                return;
             }
+
+            if (recycleRes.Outcome == DedupeRecycleOutcome.SourceMissing)
+            {
+                result.SkippedMissingCount++;
+                log?.Invoke("预览确认判重前源文件已消失，跳过: " + srcPath);
+                return;
+            }
+
+            if (recycleRes.Outcome == DedupeRecycleOutcome.SourceChanged)
+            {
+                result.SkippedChangedCount++;
+                log?.Invoke("预览确认判重后源文件状态已变更，原件保留: " + srcPath + " (" + recycleRes.Message + ")");
+                return;
+            }
+
+            result.FailedCount++;
+            log?.Invoke("预览确认判重移入回收区失败，原件已保留: " + srcPath + " -> " + recycleRes.Message);
         }
 
         private static bool SaveDocumentLocked(string libraryRoot, DriveSweepPreviewDocument doc)

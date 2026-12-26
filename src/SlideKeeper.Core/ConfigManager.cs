@@ -66,9 +66,11 @@ namespace SlideKeeper.Core
             bool addedViewerFontScale = MergeMissingViewerFontScaleDefault(appConfig);
             bool addedLibraryDateRepairDone = MergeMissingLibraryDateRepairDoneDefault(appConfig);
             bool addedDesktopSweepNotified = MergeMissingDesktopSweepNotifiedDefault(appConfig);
+            bool hadLegacyConfirmedDriveSweep = appConfig.DriveSweepConfirmed;
             bool addedDriveSweepConfirmed = MergeMissingDriveSweepConfirmedDefault(appConfig);
             bool addedSkinTheme = MergeMissingSkinThemeDefault(appConfig);
-            if (addedExtensions.Count > 0 || addedDriveSweep || addedViewerFontScale || addedLibraryDateRepairDone || addedDesktopSweepNotified || addedDriveSweepConfirmed || addedSkinTheme)
+            bool addedAutoArchiveFolders = MergeMissingAutoArchiveFoldersDefault(appConfig);
+            if (addedExtensions.Count > 0 || addedDriveSweep || addedViewerFontScale || addedLibraryDateRepairDone || addedDesktopSweepNotified || addedDriveSweepConfirmed || addedSkinTheme || addedAutoArchiveFolders)
             {
                 TrySaveJsonAtomic(configPath, appConfig);
                 if (addedExtensions.Count > 0)
@@ -98,12 +100,19 @@ namespace SlideKeeper.Core
 
                 if (addedDriveSweepConfirmed)
                 {
-                    Trace.TraceInformation("ConfigManager 已为旧 config.json 自动补齐默认配置项: DriveSweepConfirmed=false");
+                    Trace.TraceInformation(hadLegacyConfirmedDriveSweep
+                        ? "ConfigManager 已将旧 config.json 的 DriveSweepConfirmed=true 迁移清零为 false"
+                        : "ConfigManager 已为旧 config.json 自动补齐默认配置项: DriveSweepConfirmed=false");
                 }
 
                 if (addedSkinTheme)
                 {
                     Trace.TraceInformation("ConfigManager 已为旧 config.json 自动补齐默认配置项: SkinTheme=" + AppConfig.DefaultSkinTheme);
+                }
+
+                if (addedAutoArchiveFolders)
+                {
+                    Trace.TraceInformation("ConfigManager 已为旧 config.json 自动补齐默认配置项: AutoArchiveFolders=[]");
                 }
             }
 
@@ -559,7 +568,12 @@ namespace SlideKeeper.Core
 
         internal static bool MergeMissingDriveSweepConfirmedDefault(AppConfig config)
         {
-            if (config == null || config.HasDriveSweepConfirmedField)
+            if (config == null)
+            {
+                return false;
+            }
+
+            if (config.HasDriveSweepConfirmedField && !config.DriveSweepConfirmed)
             {
                 return false;
             }
@@ -576,6 +590,17 @@ namespace SlideKeeper.Core
             }
 
             config.SkinTheme = AppConfig.DefaultSkinTheme;
+            return true;
+        }
+
+        internal static bool MergeMissingAutoArchiveFoldersDefault(AppConfig config)
+        {
+            if (config == null || config.HasAutoArchiveFoldersField)
+            {
+                return false;
+            }
+
+            config.AutoArchiveFolders = new List<string>();
             return true;
         }
 

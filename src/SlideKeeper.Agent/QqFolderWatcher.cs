@@ -47,7 +47,8 @@ namespace SlideKeeper.Agent
 
         private Timer _debounceTimer;
         private bool _started;
-        private bool _disposed;
+        private volatile bool _disposed;
+        private int _refreshInProgress;
 
         public QqFolderWatcher(AppConfig config, Func<string, bool> enqueueMoveFunc)
             : this(config, enqueueMoveFunc, null, null, false, null, null, null)
@@ -83,7 +84,7 @@ namespace SlideKeeper.Agent
             _fixedDriveRootsOverride = fixedDriveRootsOverride;
         }
 
-        internal List<WatchTarget> GetActiveWatchTargetsSnapshot()
+        internal List<WatchTarget> GetActiveWatchTargetsSnapshot(bool includeDisconnected = false)
         {
             var snapshot = new List<WatchTarget>();
             lock (_slotsLock)
@@ -91,7 +92,7 @@ namespace SlideKeeper.Agent
                 for (int i = 0; i < _slots.Count; i++)
                 {
                     WatcherSlot slot = _slots[i];
-                    if (slot != null && slot.Watcher != null && slot.Target != null)
+                    if (slot != null && (includeDisconnected || slot.Watcher != null) && slot.Target != null)
                     {
                         snapshot.Add(new WatchTarget
                         {
@@ -147,15 +148,7 @@ namespace SlideKeeper.Agent
                 }
 
                 _started = true;
-                string documentsPath = _documentsPathOverride;
-                if (documentsPath == null)
-                {
-                    documentsPath = SafeGetMyDocumentsPath();
-                }
-
-                List<WatchTarget> targets = _useExplicitDiscoveryOverrides
-                    ? ResolveWatchTargets(_config, documentsPath, _weChatIniPathOverride, _qqUserDataIniPathOverride, _fixedDriveRootsOverride)
-                    : ResolveWatchTargets(_config, documentsPath);
+                List<WatchTarget> targets = ResolveConfiguredWatchTargets();
                 for (int i = 0; i < targets.Count; i++)
                 {
                     var slot = new WatcherSlot { Target = targets[i] };
@@ -171,6 +164,101 @@ namespace SlideKeeper.Agent
 
                 AgentLog.Info("QqFolderWatcher 启动完成，监听目录数: " + targets.Count);
             }
+        }
+
+        // 由后台周期任务调用，发现新登录账号并修复此前创建失败的监听。
+        // 路径探测与补扫不占用监听槽锁，同一时刻只执行一次刷新。
+        public void RefreshTargets()
+        {
+            if (_disposed || Interlocked.Exchange(ref _refreshInProgress, 1) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                lock (_slotsLock)
+                {
+                    if (_disposed || !_started)
+                    {
+                        return;
+                    }
+                }
+
+                List<WatchTarget> targets = ResolveConfiguredWatchTargets();
+                var catchupTargets = new List<WatchTarget>();
+                lock (_slotsLock)
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    var slotsByPath = new Dictionary<string, WatcherSlot>(StringComparer.OrdinalIgnoreCase);
+                    foreach (WatcherSlot slot in _slots)
+                    {
+                        slotsByPath[slot.Target.Path] = slot;
+                        if (slot.Watcher != null && !Directory.Exists(slot.Target.Path))
+                        {
+                            DisposeSlotWatcherOnly(slot);
+                        }
+                    }
+
+                    foreach (WatchTarget target in targets)
+                    {
+                        if (!slotsByPath.TryGetValue(target.Path, out WatcherSlot slot))
+                        {
+                            slot = new WatcherSlot { Target = target };
+                            _slots.Add(slot);
+                            slotsByPath.Add(target.Path, slot);
+                        }
+                        else if (target.IncludeSubdirectories && !slot.Target.IncludeSubdirectories)
+                        {
+                            slot.Target.IncludeSubdirectories = true;
+                            DisposeSlotWatcherOnly(slot);
+                        }
+
+                        // Error 回调已安排的重连会自行补扫，避免与其同时重建监听。
+                        if (slot.Watcher != null || slot.ReconnectPending)
+                        {
+                            continue;
+                        }
+
+                        TryCreateWatcherForSlotLocked(slot);
+                        if (slot.Watcher != null)
+                        {
+                            catchupTargets.Add(slot.Target);
+                        }
+                    }
+                }
+
+                foreach (WatchTarget target in catchupTargets)
+                {
+                    if (_disposed)
+                    {
+                        break;
+                    }
+
+                    AgentLog.Info("QQ/微信新建或恢复监听，开始轻量补扫: " + target.Path);
+                    RunLightweightCatchupScan(target);
+                }
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Error("QQ/微信监听目录刷新异常", ex);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _refreshInProgress, 0);
+            }
+        }
+
+        private List<WatchTarget> ResolveConfiguredWatchTargets()
+        {
+            string documentsPath = _documentsPathOverride ?? SafeGetMyDocumentsPath();
+            return _useExplicitDiscoveryOverrides
+                ? ResolveWatchTargets(_config, documentsPath, _weChatIniPathOverride, _qqUserDataIniPathOverride, _fixedDriveRootsOverride)
+                : ResolveWatchTargets(_config, documentsPath);
         }
 
         internal static List<WatchTarget> ResolveWatchTargets(AppConfig config, string documentsPath)
@@ -481,13 +569,13 @@ namespace SlideKeeper.Agent
 
                 watcher.Created += (sender, e) => OnFileCreated(e);
                 watcher.Renamed += (sender, e) => OnFileRenamed(e);
-                watcher.Error += (sender, e) => OnWatcherError(slot, e);
-                watcher.EnableRaisingEvents = true;
-
                 slot.Watcher = watcher;
+                watcher.Error += (sender, e) => OnWatcherError(slot, watcher, e);
+                watcher.EnableRaisingEvents = true;
             }
             catch (Exception ex)
             {
+                DisposeSlotWatcherOnly(slot);
                 AgentLog.Error("创建 QQ FileSystemWatcher 失败 (" + slot.Target.Path + ")", ex);
             }
         }
@@ -522,7 +610,7 @@ namespace SlideKeeper.Agent
             }
         }
 
-        private void OnWatcherError(WatcherSlot slot, ErrorEventArgs e)
+        private void OnWatcherError(WatcherSlot slot, FileSystemWatcher watcher, ErrorEventArgs e)
         {
             try
             {
@@ -532,7 +620,7 @@ namespace SlideKeeper.Agent
 
                 lock (_slotsLock)
                 {
-                    if (_disposed || slot == null)
+                    if (_disposed || slot == null || !ReferenceEquals(slot.Watcher, watcher))
                     {
                         return;
                     }
@@ -563,7 +651,7 @@ namespace SlideKeeper.Agent
 
             try
             {
-                bool shouldReschedule = false;
+                bool restored = false;
                 lock (_slotsLock)
                 {
                     if (_disposed)
@@ -577,15 +665,15 @@ namespace SlideKeeper.Agent
                     slot.ReconnectTimer = null;
 
                     TryCreateWatcherForSlotLocked(slot);
+                    restored = slot.Watcher != null;
                     if (slot.Watcher == null && Directory.Exists(slot.Target.Path))
                     {
                         slot.ReconnectPending = true;
                         slot.ReconnectTimer = new Timer(OnReconnectTimerTick, slot, ReconnectDelayMs, Timeout.Infinite);
-                        shouldReschedule = true;
                     }
                 }
 
-                if (!shouldReschedule && !_disposed)
+                if (restored && !_disposed)
                 {
                     AgentLog.Info("QQ FileSystemWatcher 重建成功，开始轻量补扫: " + slot.Target.Path);
                     RunLightweightCatchupScan(slot.Target);

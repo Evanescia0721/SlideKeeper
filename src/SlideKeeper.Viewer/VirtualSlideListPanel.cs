@@ -238,8 +238,23 @@ namespace SlideKeeper.Viewer
             base.Dispose(disposing);
         }
 
+        private bool _suspended;
+
+        internal void SetRenderingSuspended(bool suspended)
+        {
+            if (_suspended == suspended || IsDisposed || Disposing) return;
+            _suspended = suspended;
+            if (suspended)
+            {
+                DisposeAllPooledRows();
+                _pendingForceRebind = true;
+            }
+            else RenderViewport(true);
+        }
+
         private void RenderViewport(bool forceRebind)
         {
+            if (_suspended) return;
             bool effectiveForceRebind = forceRebind || _pendingForceRebind;
             if (_layoutInProgress || IsDisposed || _viewportPanel.IsDisposed)
             {

@@ -79,11 +79,7 @@ namespace SlideKeeper.Viewer
 
         internal static bool ShouldShowBanner(SlideKeeper.Core.Models.AppConfig appConfig, SlideKeeper.Core.Models.DriveSweepPreviewDocument doc)
         {
-            if (appConfig != null && appConfig.DriveSweepConfirmed)
-            {
-                return false;
-            }
-
+            _ = appConfig;
             return doc != null && !doc.Dismissed && doc.Items != null && doc.Items.Count > 0;
         }
 

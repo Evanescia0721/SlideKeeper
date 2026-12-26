@@ -1,6 +1,7 @@
-// 提供改科目标路径计算纯函数及基于 FileSafetyHelper 的安全移动与去重合并逻辑
+// 提供改科目标路径计算纯函数及基于 FileSafetyHelper 的安全移动与去重回收合并逻辑
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using SlideKeeper.Core;
@@ -224,12 +225,22 @@ namespace SlideKeeper.Viewer
 
                 var srcInfo = new FileInfo(item.FullPath);
                 long srcSize = srcInfo.Length;
-                string destPath = FileSafetyHelper.ResolveUniqueDestination(targetDir, fileName, srcSize, item.FullPath);
+                string matchedDupPath;
+                SourceFileSnapshot snapshotAtHash;
+                string destPath = FileSafetyHelper.ResolveUniqueDestination(
+                    targetDir,
+                    fileName,
+                    srcSize,
+                    item.FullPath,
+                    out matchedDupPath,
+                    out snapshotAtHash);
 
                 if (destPath == null)
                 {
-                    string primaryPath = Path.Combine(targetDir, fileName);
-                    if (PathsEqual(item.FullPath, primaryPath))
+                    string mergedTargetPath = !string.IsNullOrWhiteSpace(matchedDupPath)
+                        ? matchedDupPath
+                        : Path.Combine(targetDir, fileName);
+                    if (PathsEqual(item.FullPath, mergedTargetPath))
                     {
                         return new ReclassifyResult
                         {
@@ -240,33 +251,51 @@ namespace SlideKeeper.Viewer
                         };
                     }
 
-                    if (!File.Exists(primaryPath))
+                    if (!File.Exists(mergedTargetPath))
                     {
                         return Failed("改科失败：无法确定目标路径");
                     }
 
-                    FileSafetyHelper.DeleteFileClearingReadOnly(item.FullPath);
+                    DateTime now = DateTime.Now;
+                    DedupeRecycleManager.PurgeExpired(
+                        libraryRoot,
+                        now,
+                        DedupeRecycleManager.DefaultRetentionDays,
+                        warnMsg => Trace.TraceWarning(warnMsg));
+
+                    DedupeRecycleResult recycleRes = DedupeRecycleManager.MoveDuplicateToRecycle(
+                        libraryRoot,
+                        item.FullPath,
+                        mergedTargetPath,
+                        targetSubject,
+                        snapshotAtHash,
+                        now,
+                        warnMsg => Trace.TraceWarning(warnMsg));
+                    if (!recycleRes.Success)
+                    {
+                        return Failed("改科合并失败（原件已保留）：" + recycleRes.Message);
+                    }
+
                     long primarySize;
                     DateTime primaryTime;
-                    TryReadSizeAndTime(primaryPath, srcSize, item.FileTime, out primarySize, out primaryTime);
+                    TryReadSizeAndTime(mergedTargetPath, srcSize, item.FileTime, out primarySize, out primaryTime);
 
                     LibraryIndexManager.MoveOrMergeFile(
                         libraryRoot,
                         item.FullPath,
-                        primaryPath,
+                        mergedTargetPath,
                         targetSubject,
                         primarySize,
                         primaryTime,
                         item.IsAnswer,
                         true);
-                    OperationLogManager.UpdateDestPath(libraryRoot, item.FullPath, primaryPath);
 
                     return new ReclassifyResult
                     {
                         Success = true,
                         Merged = true,
-                        DestinationPath = primaryPath,
-                        StatusMessage = "已移至「" + targetSubject + "」（同名同大小文件已合并）"
+                        DestinationPath = mergedTargetPath,
+                        StatusMessage = "已移至「" + targetSubject + "」（同名同大小文件已合并，原件已入回收区）"
                     };
                 }
 

@@ -47,6 +47,11 @@ namespace SlideKeeper.Agent.Tests
             RunGroup("17. v1.6 追加单 Agent 启动就绪回调保留换版配置与自愈 Warn 单行落盘", Test17_V16AddendumAgentInitCallbackAndSingleLineWarn);
             RunGroup("18. v1.6.1 桌面补扫 24h 门槛、QQ/微信复制留底安静查重与撤销防回吸拦截", Test18_V161DesktopGateChatCopyAndUndoExemption);
             RunGroup("19. v1.6.2 全盘扫描排除微信/QQ 路径与目录名兜底（预览/搬运/发现异常不阻断/普通目录不误伤）", Test19_V162DriveSweeperChatExclusions);
+            RunGroup("20. v2.1.6 单2 全盘永远仅预览（清零 DriveSweepConfirmed）与投递目录自动归档及全部护栏/暂停控制", Test20_V216Task2DriveSweepPreviewOnlyAndAutoArchiveFolders);
+            RunGroup("21. v2.1.6 单3 队列判重回收区、归档前复查、失败安全保留与 Agent 启动过期清理", DedupeRecycleAgentTests.RunAll);
+            RunGroup("22. 聊天目录原件保护与监听刷新", ChatProtectionTests.RunAll);
+            RunGroup("23. 下载目录实时收集与恢复", DownloadWatcherTests.RunAll);
+            RunGroup("24. 下载优先、延迟重试与聊天原件复查", CollectionQueueTests.RunAll);
 
             Console.WriteLine();
             Console.WriteLine(string.Format(
@@ -810,10 +815,11 @@ namespace SlideKeeper.Agent.Tests
                     },
                     new[] { new UserFolderSweeper.ScanRootEntry { Label = "文档", Path = depthRoot } },
                     Path.Combine(tempDir, "AppSeparate"),
-                    null,
+                    null, null,
                     UserFolderSweeper.MaxDepth,
                     UserFolderSweeper.MaxVisitedEntries,
-                    UserFolderSweeper.MaxEnqueuedCandidates))
+                    UserFolderSweeper.MaxEnqueuedCandidates,
+                    null, null, p => { depthEnqueued.Add(p); return true; }))
                 {
                     int cnt = depthSweeper.SweepNow();
                     TestAssert.Equal(3, cnt, "深度边界 MaxDepth=6 精确入队第0、5、6层共3个课件");
@@ -1170,10 +1176,11 @@ namespace SlideKeeper.Agent.Tests
                             new UserFolderSweeper.ScanRootEntry { Label = "文档", Path = e2eDocs }
                         },
                         Path.Combine(tempDir, "E2EApp"),
-                        null,
+                        null, null,
                         UserFolderSweeper.MaxDepth,
                         UserFolderSweeper.MaxVisitedEntries,
-                        UserFolderSweeper.MaxEnqueuedCandidates))
+                        UserFolderSweeper.MaxEnqueuedCandidates,
+                        null, null, queue.CopyToLibrary))
                     {
                         int movedEnqueued = e2eSweeper.SweepNow();
                         TestAssert.Equal(2, movedEnqueued, "端到端补扫入队下载与微信接收目录共 2 份课件");
@@ -1184,7 +1191,7 @@ namespace SlideKeeper.Agent.Tests
                 string expectedChemDest = Path.Combine(e2eLib, "化学", "2026-11", "1129_化学方程式专题.pptx");
                 string expectedPhysDest = Path.Combine(e2eLib, "物理", "2026-11", "1129_牛顿定律课件.pptx");
                 TestAssert.False(File.Exists(dlSlide), "下载目录课件已被移动移除源");
-                TestAssert.False(File.Exists(wxSlide), "微信接收目录课件已被移动移除源");
+                TestAssert.True(File.Exists(wxSlide), "从文档父目录发现微信课件时也只复制并保留原件");
                 TestAssert.True(File.Exists(wxTempIgnore), "~$ 临时文件原封不动保留");
                 TestAssert.True(File.Exists(expectedChemDest), "下载目录课件正确分类归档至 化学\\2026-11");
                 TestAssert.True(File.Exists(expectedPhysDest), "微信接收目录课件正确分类归档至 物理\\2026-11");
@@ -1390,9 +1397,11 @@ namespace SlideKeeper.Agent.Tests
                 TestAssert.Equal(@"E:\", resolvedDrives[1].Path, "非系统固定盘包含 E:\\");
 
                 // 2. 安全递归（规格验收项）：注入对某子目录抛 UnauthorizedAccessException / PathTooLongException / IOException 的假枚举器
+                string safeLibRoot = Path.Combine(tempDir, "Test11Part2Lib");
+                Directory.CreateDirectory(Path.Combine(safeLibRoot, "_Config"));
                 var cfg = new AppConfig
                 {
-                    LibraryRoot = @"D:\班级课件库",
+                    LibraryRoot = safeLibRoot,
                     MaxFileSizeMB = 50,
                     EnableDriveSweep = true,
                     DriveSweepConfirmed = true
@@ -1457,11 +1466,20 @@ namespace SlideKeeper.Agent.Tests
                     DriveSweeper.MaxEnqueuedCandidates))
                 {
                     UserFolderSweeper.SweepSummary safeSummary = safeSweeper.SweepWithSummary();
-                    TestAssert.Equal(3, safeSummary.TotalEnqueuedFiles, "单目录抛 UnauthorizedAccessException/PathTooLong/IOException 时其余 3 个目录课件照常扫完");
-                    TestAssert.True(safeEnqueued.Contains(@"D:\根语文课件.pptx"), "根目录课件正常入队");
-                    TestAssert.True(safeEnqueued.Contains(@"D:\GoodMath\三角函数.pptx"), "正常子目录 GoodMath 照常入队");
-                    TestAssert.True(safeEnqueued.Contains(@"D:\GoodChem\氧化还原.pptx"), "异常目录之后的 GoodChem 仍照常扫描入队");
-                    TestAssert.False(safeEnqueued.Contains(@"D:\ProtectedDir\数学不应到达.pptx"), "异常目录被跳过不中断整盘扫描");
+                    TestAssert.Equal(0, safeSummary.TotalEnqueuedFiles, "全盘扫描永远仅预览，TotalEnqueuedFiles 保持 0");
+                    TestAssert.Equal(0, safeEnqueued.Count, "全盘扫描绝不调用 EnqueueMove");
+                    TestAssert.Equal(3, safeSummary.TotalPreviewCandidates, "单目录抛 UnauthorizedAccessException/PathTooLong/IOException 时其余 3 个目录课件照常进入预览");
+                    DriveSweepPreviewDocument safePv = DriveSweepPreviewManager.TryLoadPreview(safeLibRoot);
+                    TestAssert.True(safePv != null && safePv.Items.Count == 3, "安全递归预览清单包含 3 份课件");
+                    var safePvPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < safePv.Items.Count; i++)
+                    {
+                        safePvPaths.Add(safePv.Items[i].SourcePath);
+                    }
+                    TestAssert.True(safePvPaths.Contains(@"D:\根语文课件.pptx"), "根目录课件进入预览");
+                    TestAssert.True(safePvPaths.Contains(@"D:\GoodMath\三角函数.pptx"), "正常子目录 GoodMath 进入预览");
+                    TestAssert.True(safePvPaths.Contains(@"D:\GoodChem\氧化还原.pptx"), "异常目录之后的 GoodChem 仍照常进入预览");
+                    TestAssert.False(safePvPaths.Contains(@"D:\ProtectedDir\数学不应到达.pptx"), "异常目录被跳过不中断整盘扫描");
                 }
 
                 string safeLogText = string.Join("\n", ReadLinesShared(logPath));
@@ -1470,64 +1488,95 @@ namespace SlideKeeper.Agent.Tests
                     "单目录异常跳过后向 agent.log 写入警告日志");
 
                 // 3. 黑名单、Hidden/System/ReparsePoint 属性、LibraryRoot/BaseDirectory 子树与深度5截断（假目录树）
+                string treeRoot = Path.Combine(tempDir, "MockTreeD");
+                string treeLib = Path.Combine(treeRoot, "班级课件库");
+                string treeApp = Path.Combine(treeRoot, "SlideKeeperApp");
+                string treeSibling = Path.Combine(treeRoot, "班级课件库备份");
+                Directory.CreateDirectory(Path.Combine(treeLib, "_Config"));
+                var treeCfg = new AppConfig
+                {
+                    LibraryRoot = treeLib,
+                    MaxFileSizeMB = 50,
+                    EnableDriveSweep = true,
+                    DriveSweepConfirmed = true
+                };
+
+                string pRecycle = Path.Combine(treeRoot, "$RECYCLE.BIN");
+                string pSysVol = Path.Combine(treeRoot, "System Volume Information");
+                string pWin = Path.Combine(treeRoot, "Windows");
+                string pProg = Path.Combine(treeRoot, "Program Files");
+                string pProg86 = Path.Combine(treeRoot, "Program Files (x86)");
+                string pProgData = Path.Combine(treeRoot, "ProgramData");
+                string pRecov = Path.Combine(treeRoot, "Recovery");
+                string pDotHidden = Path.Combine(treeRoot, ".hidden");
+                string pHiddenAttr = Path.Combine(treeRoot, "HiddenAttrDir");
+                string pSysAttr = Path.Combine(treeRoot, "SystemAttrDir");
+                string pReparse = Path.Combine(treeRoot, "ReparseDir");
+                string pL1 = Path.Combine(treeRoot, "L1");
+                string pL2 = Path.Combine(pL1, "L2");
+                string pL3 = Path.Combine(pL2, "L3");
+                string pL4 = Path.Combine(pL3, "L4");
+                string pL5 = Path.Combine(pL4, "L5");
+                string pL6 = Path.Combine(pL5, "L6");
+
                 var treeDirs = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
                 {
                     {
-                        @"D:\",
+                        treeRoot,
                         new[]
                         {
-                            @"D:\$RECYCLE.BIN",
-                            @"D:\System Volume Information",
-                            @"D:\Windows",
-                            @"D:\Program Files",
-                            @"D:\Program Files (x86)",
-                            @"D:\ProgramData",
-                            @"D:\Recovery",
-                            @"D:\.hidden",
-                            @"D:\HiddenAttrDir",
-                            @"D:\SystemAttrDir",
-                            @"D:\ReparseDir",
-                            @"D:\班级课件库",
-                            @"D:\SlideKeeperApp",
-                            @"D:\班级课件库备份",
-                            @"D:\L1"
+                            pRecycle, pSysVol, pWin, pProg, pProg86, pProgData, pRecov,
+                            pDotHidden, pHiddenAttr, pSysAttr, pReparse,
+                            treeLib, treeApp, treeSibling, pL1
                         }
                     },
-                    { @"D:\Program Files", new[] { @"D:\Program Files\Sub" } },
-                    { @"D:\.hidden", new[] { @"D:\.hidden\Sub" } },
-                    { @"D:\班级课件库", new[] { @"D:\班级课件库\数学" } },
-                    { @"D:\L1", new[] { @"D:\L1\L2" } },
-                    { @"D:\L1\L2", new[] { @"D:\L1\L2\L3" } },
-                    { @"D:\L1\L2\L3", new[] { @"D:\L1\L2\L3\L4" } },
-                    { @"D:\L1\L2\L3\L4", new[] { @"D:\L1\L2\L3\L4\L5" } },
-                    { @"D:\L1\L2\L3\L4\L5", new[] { @"D:\L1\L2\L3\L4\L5\L6" } },
-                    { @"D:\L1\L2\L3\L4\L5\L6", new string[0] }
+                    { pProg, new[] { Path.Combine(pProg, "Sub") } },
+                    { pDotHidden, new[] { Path.Combine(pDotHidden, "Sub") } },
+                    { treeLib, new[] { Path.Combine(treeLib, "数学") } },
+                    { pL1, new[] { pL2 } },
+                    { pL2, new[] { pL3 } },
+                    { pL3, new[] { pL4 } },
+                    { pL4, new[] { pL5 } },
+                    { pL5, new[] { pL6 } },
+                    { pL6, new string[0] }
                 };
+                string fRootPhys = Path.Combine(treeRoot, "0层物理.pptx");
+                string fProg = Path.Combine(pProg, "数学软件自带.pptx");
+                string fDotHidden = Path.Combine(pDotHidden, "英语隐藏点目录.pptx");
+                string fHiddenAttr = Path.Combine(pHiddenAttr, "物理隐藏属性.pptx");
+                string fSysAttr = Path.Combine(pSysAttr, "化学系统属性.pptx");
+                string fReparse = Path.Combine(pReparse, "生物重解析点.pptx");
+                string fLib = Path.Combine(treeLib, "历史库内课件.pptx");
+                string fApp = Path.Combine(treeApp, "地理程序目录课件.pptx");
+                string fSibling = Path.Combine(treeSibling, "兄弟目录数学保留.pptx");
+                string fDepth5 = Path.Combine(pL5, "5层边界化学课件.pptx");
+                string fDepth6 = Path.Combine(pL6, "6层超深物理课件.pptx");
+
                 var treeFiles = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
                 {
-                    { @"D:\", new[] { @"D:\0层物理.pptx" } },
-                    { @"D:\Program Files", new[] { @"D:\Program Files\数学软件自带.pptx" } },
-                    { @"D:\.hidden", new[] { @"D:\.hidden\英语隐藏点目录.pptx" } },
-                    { @"D:\HiddenAttrDir", new[] { @"D:\HiddenAttrDir\物理隐藏属性.pptx" } },
-                    { @"D:\SystemAttrDir", new[] { @"D:\SystemAttrDir\化学系统属性.pptx" } },
-                    { @"D:\ReparseDir", new[] { @"D:\ReparseDir\生物重解析点.pptx" } },
-                    { @"D:\班级课件库", new[] { @"D:\班级课件库\历史库内课件.pptx" } },
-                    { @"D:\SlideKeeperApp", new[] { @"D:\SlideKeeperApp\地理程序目录课件.pptx" } },
-                    { @"D:\班级课件库备份", new[] { @"D:\班级课件库备份\兄弟目录数学保留.pptx" } },
-                    { @"D:\L1\L2\L3\L4\L5", new[] { @"D:\L1\L2\L3\L4\L5\5层边界化学课件.pptx" } },
-                    { @"D:\L1\L2\L3\L4\L5\L6", new[] { @"D:\L1\L2\L3\L4\L5\L6\6层超深物理课件.pptx" } }
+                    { treeRoot, new[] { fRootPhys } },
+                    { pProg, new[] { fProg } },
+                    { pDotHidden, new[] { fDotHidden } },
+                    { pHiddenAttr, new[] { fHiddenAttr } },
+                    { pSysAttr, new[] { fSysAttr } },
+                    { pReparse, new[] { fReparse } },
+                    { treeLib, new[] { fLib } },
+                    { treeApp, new[] { fApp } },
+                    { treeSibling, new[] { fSibling } },
+                    { pL5, new[] { fDepth5 } },
+                    { pL6, new[] { fDepth6 } }
                 };
 
                 var blacklistEnqueued = new List<string>();
                 using (var treeSweeper = new DriveSweeper(
-                    cfg,
+                    treeCfg,
                     p =>
                     {
                         blacklistEnqueued.Add(p);
                         return true;
                     },
-                    new[] { @"D:\" },
-                    @"D:\SlideKeeperApp",
+                    new[] { treeRoot },
+                    treeApp,
                     null,
                     @"C:\",
                     dir =>
@@ -1542,17 +1591,17 @@ namespace SlideKeeper.Agent.Tests
                     },
                     dir =>
                     {
-                        if (string.Equals(dir, @"D:\HiddenAttrDir", StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(dir, pHiddenAttr, StringComparison.OrdinalIgnoreCase))
                         {
                             return FileAttributes.Directory | FileAttributes.Hidden;
                         }
 
-                        if (string.Equals(dir, @"D:\SystemAttrDir", StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(dir, pSysAttr, StringComparison.OrdinalIgnoreCase))
                         {
                             return FileAttributes.Directory | FileAttributes.System;
                         }
 
-                        if (string.Equals(dir, @"D:\ReparseDir", StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(dir, pReparse, StringComparison.OrdinalIgnoreCase))
                         {
                             return FileAttributes.Directory | FileAttributes.ReparsePoint;
                         }
@@ -1565,19 +1614,30 @@ namespace SlideKeeper.Agent.Tests
                     DriveSweeper.MaxVisitedEntries,
                     DriveSweeper.MaxEnqueuedCandidates))
                 {
-                    int hitCount = treeSweeper.SweepNow();
-                    TestAssert.Equal(3, hitCount, "黑名单/属性/子树排除与深度5截断精确命中 3 个合法课件");
-                    TestAssert.True(blacklistEnqueued.Contains(@"D:\0层物理.pptx"), "深度0层课件命中");
-                    TestAssert.True(blacklistEnqueued.Contains(@"D:\班级课件库备份\兄弟目录数学保留.pptx"), "同前缀兄弟目录不被 LibraryRoot 误排");
-                    TestAssert.True(blacklistEnqueued.Contains(@"D:\L1\L2\L3\L4\L5\5层边界化学课件.pptx"), "最大深度第5层课件正常收集");
-                    TestAssert.False(blacklistEnqueued.Contains(@"D:\L1\L2\L3\L4\L5\L6\6层超深物理课件.pptx"), "第6层超深目录正确截断跳过");
-                    TestAssert.False(blacklistEnqueued.Contains(@"D:\Program Files\数学软件自带.pptx"), "Program Files 黑名单目录正确跳过");
-                    TestAssert.False(blacklistEnqueued.Contains(@"D:\.hidden\英语隐藏点目录.pptx"), "以 . 开头的目录正确跳过");
-                    TestAssert.False(blacklistEnqueued.Contains(@"D:\HiddenAttrDir\物理隐藏属性.pptx"), "Hidden 属性目录正确跳过");
-                    TestAssert.False(blacklistEnqueued.Contains(@"D:\SystemAttrDir\化学系统属性.pptx"), "System 属性目录正确跳过");
-                    TestAssert.False(blacklistEnqueued.Contains(@"D:\ReparseDir\生物重解析点.pptx"), "ReparsePoint 目录正确跳过");
-                    TestAssert.False(blacklistEnqueued.Contains(@"D:\班级课件库\历史库内课件.pptx"), "LibraryRoot 子树正确整棵跳过");
-                    TestAssert.False(blacklistEnqueued.Contains(@"D:\SlideKeeperApp\地理程序目录课件.pptx"), "BaseDirectory 子树正确整棵跳过");
+                    UserFolderSweeper.SweepSummary treeSummary = treeSweeper.SweepWithSummary();
+                    TestAssert.Equal(0, treeSummary.TotalEnqueuedFiles, "黑名单树全盘扫描入队数保持 0");
+                    TestAssert.Equal(0, blacklistEnqueued.Count, "黑名单树全盘扫描绝不调用 EnqueueMove");
+                    TestAssert.Equal(3, treeSummary.TotalPreviewCandidates, "黑名单/属性/子树排除与深度5截断精确命中 3 个合法课件进入预览");
+                    DriveSweepPreviewDocument treePv = DriveSweepPreviewManager.TryLoadPreview(treeLib);
+                    var treePvPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (treePv != null && treePv.Items != null)
+                    {
+                        for (int i = 0; i < treePv.Items.Count; i++)
+                        {
+                            treePvPaths.Add(Path.GetFullPath(treePv.Items[i].SourcePath));
+                        }
+                    }
+                    TestAssert.True(treePvPaths.Contains(Path.GetFullPath(fRootPhys)), "深度0层课件命中预览");
+                    TestAssert.True(treePvPaths.Contains(Path.GetFullPath(fSibling)), "同前缀兄弟目录不被 LibraryRoot 误排");
+                    TestAssert.True(treePvPaths.Contains(Path.GetFullPath(fDepth5)), "最大深度第5层课件正常进入预览");
+                    TestAssert.False(treePvPaths.Contains(Path.GetFullPath(fDepth6)), "第6层超深目录正确截断跳过");
+                    TestAssert.False(treePvPaths.Contains(Path.GetFullPath(fProg)), "Program Files 黑名单目录正确跳过");
+                    TestAssert.False(treePvPaths.Contains(Path.GetFullPath(fDotHidden)), "以 . 开头的目录正确跳过");
+                    TestAssert.False(treePvPaths.Contains(Path.GetFullPath(fHiddenAttr)), "Hidden 属性目录正确跳过");
+                    TestAssert.False(treePvPaths.Contains(Path.GetFullPath(fSysAttr)), "System 属性目录正确跳过");
+                    TestAssert.False(treePvPaths.Contains(Path.GetFullPath(fReparse)), "ReparsePoint 目录正确跳过");
+                    TestAssert.False(treePvPaths.Contains(Path.GetFullPath(fLib)), "LibraryRoot 子树正确整棵跳过");
+                    TestAssert.False(treePvPaths.Contains(Path.GetFullPath(fApp)), "BaseDirectory 子树正确整棵跳过");
                 }
 
                 // 4. EnableDriveSweep=false 开关关闭时不扫描；独立防重入与 BelowNormal 后台线程
@@ -1634,19 +1694,18 @@ namespace SlideKeeper.Agent.Tests
                         UserFolderSweeper.MaxEnqueuedCandidates))
                     using (var dSweeper = new DriveSweeper(
                         cfg,
-                        p =>
-                        {
-                            drivePriority = Thread.CurrentThread.Priority;
-                            driveEntered.Set();
-                            driveRelease.Wait(5000);
-                            driveDone.Set();
-                            return true;
-                        },
+                        _ => true,
                         new[] { reentrantDriveDir },
                         Path.Combine(tempDir, "AppOnly"),
                         null,
                         @"C:\",
-                        null,
+                        dir =>
+                        {
+                            drivePriority = Thread.CurrentThread.Priority;
+                            driveEntered.Set();
+                            driveRelease.Wait(5000);
+                            return Directory.EnumerateFiles(dir, "*", SearchOption.TopDirectoryOnly);
+                        },
                         null,
                         null,
                         null,
@@ -1655,6 +1714,7 @@ namespace SlideKeeper.Agent.Tests
                         DriveSweeper.MaxVisitedEntries,
                         DriveSweeper.MaxEnqueuedCandidates))
                     {
+                        dSweeper.PreviewGenerated += _ => driveDone.Set();
                         TestAssert.True(uSweeper.StartBackgroundSweep(), "UserFolderSweeper 启动后台扫描");
                         TestAssert.True(userEntered.Wait(5000), "UserFolderSweeper 正在运行");
                         TestAssert.True(dSweeper.StartBackgroundSweep(), "UserFolderSweeper 运行期间 DriveSweeper 仍可独立启动（防重入互不干扰）");
@@ -1718,6 +1778,7 @@ namespace SlideKeeper.Agent.Tests
 
                 var hostUserCaptured = new List<string>();
                 var hostDriveCaptured = new List<string>();
+                int hostDrivePreviewCount = 0;
                 using (var hostUserDone = new ManualResetEventSlim(false))
                 using (var hostDriveDone = new ManualResetEventSlim(false))
                 using (var host = new AgentServiceHost(
@@ -1746,7 +1807,6 @@ namespace SlideKeeper.Agent.Tests
                         DriveSweepEnqueueOverride = p =>
                         {
                             lock (hostDriveCaptured) { hostDriveCaptured.Add(p); }
-                            hostDriveDone.Set();
                             return true;
                         },
                         DocumentsPathOverride = hostDocs,
@@ -1758,11 +1818,21 @@ namespace SlideKeeper.Agent.Tests
                         RemovableDriveScannerOverride = () => new[] { 'E' }
                     }))
                 {
+                    host.DriveSweepPreviewGenerated += cnt =>
+                    {
+                        hostDrivePreviewCount = cnt;
+                        hostDriveDone.Set();
+                    };
                     host.Start();
                     TestAssert.True(host.IsInitialized, "AgentServiceHost 综合启动成功");
                     TestAssert.True(hostUserDone.Wait(5000), "AgentServiceHost 启动后异步触发 UserFolderSweeper");
-                    TestAssert.True(hostDriveDone.Wait(5000), "AgentServiceHost 启动后异步触发 DriveSweeper");
-                    TestAssert.True(hostDriveCaptured.Contains(Path.GetFullPath(driveSlide)), "DriveSweeper 捕获全盘扫描模拟盘课件");
+                    TestAssert.True(hostDriveDone.Wait(5000), "AgentServiceHost 启动后异步触发 DriveSweeper 预览");
+                    TestAssert.Equal(0, hostDriveCaptured.Count, "即使旧配置曾有 DriveSweepConfirmed=true，启动全盘扫描仍不直接入队");
+                    TestAssert.Equal(1, hostDrivePreviewCount, "DriveSweeper 预览捕获 1 份模拟盘课件");
+                    DriveSweepPreviewDocument hostPv1 = DriveSweepPreviewManager.TryLoadPreview(hostLib);
+                    TestAssert.True(
+                        hostPv1 != null && hostPv1.Items.Exists(x => string.Equals(Path.GetFullPath(x.SourcePath), Path.GetFullPath(driveSlide), StringComparison.OrdinalIgnoreCase)),
+                        "DriveSweeper 预览包含全盘扫描模拟盘课件");
 
                     string hostLogPath = Path.Combine(hostLib, "_Config", "agent.log");
                     List<string> logLines = new List<string>(ReadLinesShared(hostLogPath));
@@ -1780,9 +1850,10 @@ namespace SlideKeeper.Agent.Tests
                     TestAssert.True(joinedLog.Contains("=== 本次启动挂载路径总数:"), "agent.log 末尾打印挂载路径总数");
                     TestAssert.False(joinedLog.Contains("[桌面/下载/文档] 下载:"), "不存在的下载目录不被打印为已挂载");
 
-                    // 再次触发 SweepDrivesNow 应可在上轮结束后正常执行
+                    // 再次触发 SweepDrivesNow 应可在上轮结束后正常生成新一轮预览
                     string secondDriveSlide = Path.Combine(hostDriveD, "历史抗日战争.pptx");
                     WriteDummyFile(secondDriveSlide, 256, 0x13);
+                    hostDriveDone.Reset();
                     bool secondTriggered = false;
                     for (int attempt = 0; attempt < 50; attempt++)
                     {
@@ -1794,24 +1865,15 @@ namespace SlideKeeper.Agent.Tests
                         Thread.Sleep(20);
                     }
                     TestAssert.True(secondTriggered, "SweepDrivesNow 在上轮完成后可再次手动触发");
-
-                    bool capturedSecond = false;
-                    for (int waitIdx = 0; waitIdx < 100; waitIdx++)
-                    {
-                        lock (hostDriveCaptured)
-                        {
-                            if (hostDriveCaptured.Contains(Path.GetFullPath(secondDriveSlide)))
-                            {
-                                capturedSecond = true;
-                                break;
-                            }
-                        }
-                        Thread.Sleep(20);
-                    }
-                    TestAssert.True(capturedSecond, "手动 SweepDrivesNow 成功捕获新增课件");
+                    TestAssert.True(hostDriveDone.Wait(5000), "手动 SweepDrivesNow 异步完成新一轮预览生成");
+                    DriveSweepPreviewDocument hostPv2 = DriveSweepPreviewManager.TryLoadPreview(hostLib);
+                    TestAssert.True(
+                        hostPv2 != null && hostPv2.Items.Exists(x => string.Equals(Path.GetFullPath(x.SourcePath), Path.GetFullPath(secondDriveSlide), StringComparison.OrdinalIgnoreCase)),
+                        "手动 SweepDrivesNow 成功将新增课件纳入待确认预览");
+                    TestAssert.Equal(0, hostDriveCaptured.Count, "手动 SweepDrivesNow 依然保持零直接入队");
                 }
 
-                // 6. DriveSweeper 端到端串联 SerialMoveQueue（真实磁盘临时树 + 模拟异常子目录 + 保留 LastWriteTimeUtc）
+                // 6. DriveSweeper 预览 -> ExecuteConfirmedPreview 端到端确认搬运（真实磁盘临时树 + 模拟异常子目录 + 保留 LastWriteTimeUtc）
                 string e2eDriveLib = Path.Combine(tempDir, "E2EDriveLib");
                 string e2eDriveRoot = Path.Combine(tempDir, "E2EDriveD");
                 string e2eGoodSub = Path.Combine(e2eDriveRoot, "教案目录");
@@ -1880,16 +1942,23 @@ namespace SlideKeeper.Agent.Tests
                         DriveSweeper.MaxEnqueuedCandidates,
                         queue.GetClassifierSnapshot))
                     {
-                        int movedCount = e2eDriveSweeper.SweepNow();
-                        TestAssert.Equal(1, movedCount, "DriveSweeper 端到端仅入队合法教案目录课件（跳过黑名单与异常子目录）");
-                        TestAssert.True(queue.WaitForIdle(5000), "SerialMoveQueue 在限时内完成 DriveSweeper 课件搬运");
+                        UserFolderSweeper.SweepSummary e2eSummary = e2eDriveSweeper.SweepWithSummary();
+                        TestAssert.Equal(0, e2eSummary.TotalEnqueuedFiles, "DriveSweeper 端到端扫描仅产预览不入队");
+                        TestAssert.Equal(1, e2eSummary.TotalPreviewCandidates, "DriveSweeper 端到端仅将合法教案目录课件列入预览（跳过黑名单与异常子目录）");
+                        TestAssert.True(File.Exists(e2eSlide), "确认前全盘扫描不搬移源文件");
                     }
                 }
 
+                DriveSweepConfirmResult e2eConfirm = DriveSweepPreviewManager.ExecuteConfirmedPreview(
+                    e2eDriveLib,
+                    e2eDriveCfg.Config,
+                    e2eDriveCfg.Rules,
+                    e2eNow);
+                TestAssert.Equal(1, e2eConfirm.MovedCount, "确认搬运成功归档 1 份预览课件");
                 string expectedE2EDest = Path.Combine(e2eDriveLib, "英语", "2025-11", "1118_英语派生词精炼.pptx");
-                TestAssert.False(File.Exists(e2eSlide), "DriveSweeper 端到端搬运后源文件已移除");
-                TestAssert.True(File.Exists(expectedE2EDest), "含「派生词」课件经 DriveSweeper 归档至 英语\\2025-11");
-                TestAssert.Equal(expectedE2ELwtUtc, File.GetLastWriteTimeUtc(expectedE2EDest), "DriveSweeper 端到端搬运保留原 LastWriteTimeUtc");
+                TestAssert.False(File.Exists(e2eSlide), "确认搬运后源文件已移除");
+                TestAssert.True(File.Exists(expectedE2EDest), "含「派生词」课件经 DriveSweeper 预览确认归档至 英语\\2025-11");
+                TestAssert.Equal(expectedE2ELwtUtc, File.GetLastWriteTimeUtc(expectedE2EDest), "预览确认搬运保留原 LastWriteTimeUtc");
                 TestAssert.True(File.Exists(e2eDeniedSlide), "抛异常受限目录内文件保持未动");
                 TestAssert.True(File.Exists(e2eBlacklistSlide), "黑名单 Program Files 目录内文件保持未动");
             }
@@ -1998,8 +2067,19 @@ namespace SlideKeeper.Agent.Tests
                 }
 
                 TestAssert.True(guardrailSummary.HasClassificationGuardrail, "SweepSummary 标记已启用分类护栏");
-                TestAssert.Equal(5, guardrailSummary.TotalEnqueuedFiles, "三类文件中仅显式学科(2)+关键词命中(3)共5个入队");
+                TestAssert.Equal(0, guardrailSummary.TotalEnqueuedFiles, "全盘扫描仅产预览，TotalEnqueuedFiles == 0");
+                TestAssert.Equal(5, guardrailSummary.TotalPreviewCandidates, "三类文件中仅显式学科(2)+关键词命中(3)共5个进入预览");
                 TestAssert.Equal(3, guardrailSummary.TotalSkippedUnclassifiedFiles, "3个未分类白名单候选文件被护栏拦截（不含非白名单 .txt）");
+
+                TestAssert.True(File.Exists(explicitRoot), "确认搬运前显式学科文件留在原地");
+                TestAssert.True(File.Exists(explicitSub), "确认搬运前显式学科子目录文件留在原地");
+
+                DriveSweepConfirmResult guardrailConfirm = DriveSweepPreviewManager.ExecuteConfirmedPreview(
+                    libRoot,
+                    loaded.Config,
+                    loaded.Rules,
+                    morningTime);
+                TestAssert.Equal(5, guardrailConfirm.MovedCount, "确认搬运后 5 个预览命中课件安全归档");
 
                 TestAssert.False(File.Exists(explicitRoot), "显式学科文件高二化学实验提纲.pptx已移动移除源");
                 TestAssert.False(File.Exists(explicitSub), "显式学科文件语文现代文讲义.pdf已移动移除源");
@@ -2098,11 +2178,18 @@ namespace SlideKeeper.Agent.Tests
                         customQueue.GetClassifierSnapshot))
                     {
                         UserFolderSweeper.SweepSummary customSummary = customSweeper.SweepWithSummary();
-                        TestAssert.Equal(1, customSummary.TotalEnqueuedFiles, "自定义规则下 校本天文观测记录.pptx 命中入队");
+                        TestAssert.Equal(0, customSummary.TotalEnqueuedFiles, "自定义规则全盘扫描入队数为 0");
+                        TestAssert.Equal(1, customSummary.TotalPreviewCandidates, "自定义规则下 校本天文观测记录.pptx 命中预览");
                         TestAssert.Equal(1, customSummary.TotalSkippedUnclassifiedFiles, "自定义规则下 通用会议纪要.pptx 被护栏跳过");
-                        TestAssert.True(customQueue.WaitForIdle(5000), "自定义规则队列处理完成");
                     }
                 }
+
+                DriveSweepConfirmResult customConfirm = DriveSweepPreviewManager.ExecuteConfirmedPreview(
+                    customLib,
+                    customCfg,
+                    customRules,
+                    morningTime);
+                TestAssert.Equal(1, customConfirm.MovedCount, "自定义规则预览确认后搬运 1 份课件");
 
                 TestAssert.False(File.Exists(customHit), "自定义关键词课件已移动到库");
                 TestAssert.True(File.Exists(Path.Combine(customLib, "物理", "2026-11", "1130_校本天文观测记录.pptx")), "自定义关键词课件与入队后分类一致进入 物理");
@@ -2230,6 +2317,7 @@ namespace SlideKeeper.Agent.Tests
 
                 var hostUserCaptured = new List<string>();
                 var hostDriveCaptured = new List<string>();
+                int hostDrivePreviewCnt = -1;
                 using (var hostUserDone = new ManualResetEventSlim(false))
                 using (var hostDriveDone = new ManualResetEventSlim(false))
                 using (var host = new AgentServiceHost(
@@ -2250,14 +2338,7 @@ namespace SlideKeeper.Agent.Tests
                         DriveSweepRootsOverride = new[] { hostDrive },
                         DriveSweepEnqueueOverride = p =>
                         {
-                            lock (hostDriveCaptured)
-                            {
-                                hostDriveCaptured.Add(p);
-                                if (hostDriveCaptured.Count >= 2)
-                                {
-                                    hostDriveDone.Set();
-                                }
-                            }
+                            lock (hostDriveCaptured) { hostDriveCaptured.Add(p); }
                             return true;
                         },
                         DocumentsPathOverride = Path.Combine(tempDir, "MissingDocs"),
@@ -2269,10 +2350,15 @@ namespace SlideKeeper.Agent.Tests
                         RemovableDriveScannerOverride = () => new char[0]
                     }))
                 {
+                    host.DriveSweepPreviewGenerated += cnt =>
+                    {
+                        hostDrivePreviewCnt = cnt;
+                        hostDriveDone.Set();
+                    };
                     host.Start();
                     TestAssert.True(host.IsInitialized, "AgentServiceHost 护栏联调启动成功");
                     TestAssert.True(hostUserDone.Wait(5000), "AgentServiceHost 桌面无分类文件正常入队");
-                    TestAssert.True(hostDriveDone.Wait(5000), "AgentServiceHost 全盘分类命中文件正常入队");
+                    TestAssert.True(hostDriveDone.Wait(5000), "AgentServiceHost 全盘分类命中文件生成预览完成");
 
                     // 等待 DriveSweeper 完成日志落盘
                     string hostLogPath = Path.Combine(hostLib, "_Config", "agent.log");
@@ -2293,9 +2379,20 @@ namespace SlideKeeper.Agent.Tests
                     }
 
                     TestAssert.True(hostUserCaptured.Contains(Path.GetFullPath(hostDesktopUnclass)), "AgentServiceHost 下桌面无分类文件照常入队");
-                    TestAssert.True(hostDriveCaptured.Contains(Path.GetFullPath(hostDriveExplicit)), "AgentServiceHost 下全盘显式学科文件入队");
-                    TestAssert.True(hostDriveCaptured.Contains(Path.GetFullPath(hostDriveKeyword)), "AgentServiceHost 下全盘关键词文件入队");
-                    TestAssert.False(hostDriveCaptured.Contains(Path.GetFullPath(hostDriveUnclass)), "AgentServiceHost 下全盘无分类文件被护栏拦截");
+                    TestAssert.Equal(0, hostDriveCaptured.Count, "AgentServiceHost 全盘扫描永远仅产预览不直接入队");
+                    TestAssert.Equal(2, hostDrivePreviewCnt, "AgentServiceHost 全盘预览命中 2 份有效学科课件");
+                    DriveSweepPreviewDocument hostPv = DriveSweepPreviewManager.TryLoadPreview(hostLib);
+                    var hostPvPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (hostPv != null && hostPv.Items != null)
+                    {
+                        for (int i = 0; i < hostPv.Items.Count; i++)
+                        {
+                            hostPvPaths.Add(Path.GetFullPath(hostPv.Items[i].SourcePath));
+                        }
+                    }
+                    TestAssert.True(hostPvPaths.Contains(Path.GetFullPath(hostDriveExplicit)), "AgentServiceHost 下全盘显式学科文件进入预览");
+                    TestAssert.True(hostPvPaths.Contains(Path.GetFullPath(hostDriveKeyword)), "AgentServiceHost 下全盘关键词文件进入预览");
+                    TestAssert.False(hostPvPaths.Contains(Path.GetFullPath(hostDriveUnclass)), "AgentServiceHost 下全盘无分类文件被护栏拦截");
                     TestAssert.True(File.Exists(hostDriveUnclass), "AgentServiceHost 下全盘无分类文件留在原地");
                     TestAssert.True(foundHostSummaryLine, "AgentServiceHost 全盘跳过计数准确写入 agent.log 汇总行");
                 }
@@ -2323,7 +2420,8 @@ namespace SlideKeeper.Agent.Tests
                     DriveSweeper.MaxEnqueuedCandidates))
                 {
                     UserFolderSweeper.SweepSummary cleanSummary = cleanSweeper.SweepWithSummary();
-                    TestAssert.Equal(1, cleanSummary.TotalEnqueuedFiles, "全可分类目录入队 1 个");
+                    TestAssert.Equal(0, cleanSummary.TotalEnqueuedFiles, "全可分类目录全盘扫描入队数为 0");
+                    TestAssert.Equal(1, cleanSummary.TotalPreviewCandidates, "全可分类目录进入预览 1 个");
                     TestAssert.Equal(0, cleanSummary.TotalSkippedUnclassifiedFiles, "全可分类目录未分类跳过数为 0");
                 }
 
@@ -3638,14 +3736,25 @@ namespace SlideKeeper.Agent.Tests
                     null))
                 {
                     UserFolderSweeper.SweepSummary fbSummary = fallbackSweeper.SweepWithSummary();
-                    TestAssert.Equal(3, fbSummary.TotalEnqueuedFiles, "未注入发现根时仅普通目录与 msg/FileRecv 共 3 个课件入选");
+                    TestAssert.Equal(0, fbSummary.TotalEnqueuedFiles, "未注入发现根时全盘扫描入队数保持 0");
+                    TestAssert.Equal(0, fbEnqueued.Count, "未注入发现根时全盘扫描绝不调用 EnqueueMove");
+                    TestAssert.Equal(3, fbSummary.TotalPreviewCandidates, "未注入发现根时仅普通目录与 msg/FileRecv 共 3 个课件进入预览");
                     TestAssert.Equal(0, fbSummary.TotalSkippedUnclassifiedFiles, "绕开的聊天目录不计入未分类跳过统计");
-                    TestAssert.False(fbEnqueued.Contains(Path.GetFullPath(fbWx3)), "未注入发现根时绕开 WeChat Files 子树");
-                    TestAssert.False(fbEnqueued.Contains(Path.GetFullPath(fbWx4)), "未注入发现根时绕开 xwechat_files 子树");
-                    TestAssert.False(fbEnqueued.Contains(Path.GetFullPath(fbQq)), "未注入发现根时绕开 Tencent Files 子树");
-                    TestAssert.True(fbEnqueued.Contains(Path.GetFullPath(fbNormalMsg)), "普通名为 msg 的目录不被误伤，课件照常入选");
-                    TestAssert.True(fbEnqueued.Contains(Path.GetFullPath(fbNormalRecv)), "普通名为 FileRecv 的目录不被误伤，课件照常入选");
-                    TestAssert.True(fbEnqueued.Contains(Path.GetFullPath(fbNormalSameName)), "同盘普通文件夹里的同名课件照常入选");
+                    DriveSweepPreviewDocument fbPv = DriveSweepPreviewManager.TryLoadPreview(fallbackLib);
+                    var fbPvPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (fbPv != null && fbPv.Items != null)
+                    {
+                        for (int i = 0; i < fbPv.Items.Count; i++)
+                        {
+                            fbPvPaths.Add(Path.GetFullPath(fbPv.Items[i].SourcePath));
+                        }
+                    }
+                    TestAssert.False(fbPvPaths.Contains(Path.GetFullPath(fbWx3)), "未注入发现根时绕开 WeChat Files 子树");
+                    TestAssert.False(fbPvPaths.Contains(Path.GetFullPath(fbWx4)), "未注入发现根时绕开 xwechat_files 子树");
+                    TestAssert.False(fbPvPaths.Contains(Path.GetFullPath(fbQq)), "未注入发现根时绕开 Tencent Files 子树");
+                    TestAssert.True(fbPvPaths.Contains(Path.GetFullPath(fbNormalMsg)), "普通名为 msg 的目录不被误伤，课件照常进入预览");
+                    TestAssert.True(fbPvPaths.Contains(Path.GetFullPath(fbNormalRecv)), "普通名为 FileRecv 的目录不被误伤，课件照常进入预览");
+                    TestAssert.True(fbPvPaths.Contains(Path.GetFullPath(fbNormalSameName)), "同盘普通文件夹里的同名课件照常进入预览");
                 }
 
                 // 验证直接把 xwechat_files 当扫描根时同样被跳过
@@ -3667,7 +3776,9 @@ namespace SlideKeeper.Agent.Tests
                     () => new ClassifierEngine(fbLoaded.Rules, null),
                     null))
                 {
-                    TestAssert.Equal(0, directBlacklistRootSweeper.SweepNow(), "直接以 xwechat_files 为扫描根且未注入发现根时同样绕开");
+                    UserFolderSweeper.SweepSummary directBlSummary = directBlacklistRootSweeper.SweepWithSummary();
+                    TestAssert.Equal(0, directBlSummary.TotalEnqueuedFiles, "直接以 xwechat_files 为扫描根时入队为 0");
+                    TestAssert.Equal(0, directBlSummary.TotalPreviewCandidates, "直接以 xwechat_files 为扫描根且未注入发现根时同样绕开（预览 0）");
                 }
 
                 string fbLogText = string.Join("\n", ReadLinesShared(fallbackLog));
@@ -3710,10 +3821,20 @@ namespace SlideKeeper.Agent.Tests
                     List<string> subtrees = pathOnlySweeper.GetExcludedSubtrees();
                     TestAssert.True(subtrees.Contains(Path.GetFullPath(customChatRoot)), "GetExcludedSubtrees 并入注入的聊天存储根路径");
                     UserFolderSweeper.SweepSummary pathSummary = pathOnlySweeper.SweepWithSummary();
-                    TestAssert.Equal(2, pathSummary.TotalEnqueuedFiles, "按路径排除非专有命名的聊天目录后，仅兄弟目录与普通目录共 2 个课件入选");
-                    TestAssert.False(pathOnlyEnqueued.Contains(Path.GetFullPath(customChatSlide)), "注入聊天根整棵子树被排除");
-                    TestAssert.True(pathOnlyEnqueued.Contains(Path.GetFullPath(customSiblingSlide)), "同前缀兄弟目录不被误排");
-                    TestAssert.True(pathOnlyEnqueued.Contains(Path.GetFullPath(customNormalSlide)), "普通目录同名课件照常入选");
+                    TestAssert.Equal(0, pathSummary.TotalEnqueuedFiles, "按路径排除全盘扫描入队数为 0");
+                    TestAssert.Equal(2, pathSummary.TotalPreviewCandidates, "按路径排除非专有命名的聊天目录后，仅兄弟目录与普通目录共 2 个课件进入预览");
+                    DriveSweepPreviewDocument pathPv = DriveSweepPreviewManager.TryLoadPreview(fallbackLib);
+                    var pathPvPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (pathPv != null && pathPv.Items != null)
+                    {
+                        for (int i = 0; i < pathPv.Items.Count; i++)
+                        {
+                            pathPvPaths.Add(Path.GetFullPath(pathPv.Items[i].SourcePath));
+                        }
+                    }
+                    TestAssert.False(pathPvPaths.Contains(Path.GetFullPath(customChatSlide)), "注入聊天根整棵子树被排除");
+                    TestAssert.True(pathPvPaths.Contains(Path.GetFullPath(customSiblingSlide)), "同前缀兄弟目录不被误排");
+                    TestAssert.True(pathPvPaths.Contains(Path.GetFullPath(customNormalSlide)), "普通目录同名课件照常进入预览");
                 }
 
                 // 发现提供器抛异常时保留基础排除名单、不报错、不阻断扫描
@@ -3741,7 +3862,8 @@ namespace SlideKeeper.Agent.Tests
                     List<string> baseSubtrees = resilientSweeper.GetExcludedSubtrees();
                     TestAssert.True(baseSubtrees.Contains(Path.GetFullPath(fallbackLib)), "发现失败时仍保留 LibraryRoot 基础排除");
                     UserFolderSweeper.SweepSummary resilientSummary = resilientSweeper.SweepWithSummary();
-                    TestAssert.Equal(3, resilientSummary.TotalEnqueuedFiles, "发现失败时不阻断全盘扫描，正常扫描完成");
+                    TestAssert.Equal(0, resilientSummary.TotalEnqueuedFiles, "发现失败时全盘扫描仍入队 0");
+                    TestAssert.Equal(3, resilientSummary.TotalPreviewCandidates, "发现失败时不阻断全盘扫描，正常生成 3 份预览");
                 }
 
                 string throwingLogText = File.Exists(throwingLog) ? string.Join("\n", ReadLinesShared(throwingLog)) : string.Empty;
@@ -3850,7 +3972,7 @@ namespace SlideKeeper.Agent.Tests
                 TestAssert.True(hostLogText.Contains("[全盘扫描-黑名单]") && hostLogText.Contains("xwechat_files") && hostLogText.Contains("Tencent Files"), "启动日志黑名单行同步体现三大聊天目录名");
                 TestAssert.False(hostLogText.Contains("跳过未分类文件"), "存在聊天目录时未误计为未分类文件日志");
 
-                // 5. AgentServiceHost 端到端确认搬运态 + 注入异常提供器不阻断
+                // 5. AgentServiceHost 加载旧 DriveSweepConfirmed=true 迁移清零 + 异常发现提供器下仍仅产预览不入队且绕开聊天黑名单
                 string confirmedLib = Path.Combine(tempDir, "HostConfirmedLib");
                 string confirmedCfgDir = Path.Combine(confirmedLib, "_Config");
                 Directory.CreateDirectory(confirmedCfgDir);
@@ -3861,6 +3983,7 @@ namespace SlideKeeper.Agent.Tests
                 ConfigManager.SaveAppConfig(confirmedCfgDir, confirmedLoaded.Config);
 
                 var confirmedEnqueued = new List<string>();
+                int confirmedPreviewReported = -1;
                 using (var confirmedDone = new ManualResetEventSlim(false))
                 using (var confirmedHost = new AgentServiceHost(
                     confirmedLib,
@@ -3876,10 +3999,6 @@ namespace SlideKeeper.Agent.Tests
                             lock (confirmedEnqueued)
                             {
                                 confirmedEnqueued.Add(Path.GetFullPath(p));
-                                if (confirmedEnqueued.Count >= 2)
-                                {
-                                    confirmedDone.Set();
-                                }
                             }
                             return true;
                         },
@@ -3895,19 +4014,36 @@ namespace SlideKeeper.Agent.Tests
                         LibraryDateRepairRunnerOverride = _ => new LibraryDateRepairSummary { Completed = true }
                     }))
                 {
+                    confirmedHost.DriveSweepPreviewGenerated += cnt =>
+                    {
+                        confirmedPreviewReported = cnt;
+                        confirmedDone.Set();
+                    };
                     confirmedHost.Start();
                     TestAssert.True(confirmedHost.IsInitialized, "Host 异常发现提供器场景启动成功");
-                    TestAssert.True(confirmedDone.Wait(5000), "Host 异常发现提供器不阻断 DriveSweeper 正常完成");
+                    TestAssert.True(confirmedDone.Wait(5000), "Host 异常发现提供器不阻断 DriveSweeper 预览正常完成");
                     Thread.Sleep(150);
 
                     lock (confirmedEnqueued)
                     {
-                        TestAssert.True(confirmedEnqueued.Contains(Path.GetFullPath(hostNormalSameName)), "确认搬运态下普通目录课件正常入队");
-                        TestAssert.True(confirmedEnqueued.Contains(Path.GetFullPath(hostNormalOther)), "确认搬运态下普通目录其余课件正常入队");
-                        TestAssert.False(confirmedEnqueued.Contains(Path.GetFullPath(hostWx3)), "确认搬运态下依赖目录名兜底仍绕开 WeChat Files");
-                        TestAssert.False(confirmedEnqueued.Contains(Path.GetFullPath(hostWx4)), "确认搬运态下依赖目录名兜底仍绕开 xwechat_files");
-                        TestAssert.False(confirmedEnqueued.Contains(Path.GetFullPath(hostQq)), "确认搬运态下依赖目录名兜底仍绕开 Tencent Files");
+                        TestAssert.Equal(0, confirmedEnqueued.Count, "即使旧配置 DriveSweepConfirmed=true，Host 启动全盘扫描仍不入队");
                     }
+                    TestAssert.Equal(3, confirmedPreviewReported, "异常发现提供器场景不阻断扫描且依赖目录名兜底绕开三大聊天目录（命中其余 3 份）");
+                    TestAssert.False(ConfigManager.LoadOrCreateDefaults(confirmedCfgDir).Config.DriveSweepConfirmed, "Host 启动加载旧配置后已将 DriveSweepConfirmed 清零持久化");
+                    DriveSweepPreviewDocument confirmedPv = DriveSweepPreviewManager.TryLoadPreview(confirmedLib);
+                    var confirmedPvPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (confirmedPv != null && confirmedPv.Items != null)
+                    {
+                        for (int i = 0; i < confirmedPv.Items.Count; i++)
+                        {
+                            confirmedPvPaths.Add(Path.GetFullPath(confirmedPv.Items[i].SourcePath));
+                        }
+                    }
+                    TestAssert.True(confirmedPvPaths.Contains(Path.GetFullPath(hostNormalSameName)), "预览态下普通目录课件正常进入预览");
+                    TestAssert.True(confirmedPvPaths.Contains(Path.GetFullPath(hostNormalOther)), "预览态下普通目录其余课件正常进入预览");
+                    TestAssert.False(confirmedPvPaths.Contains(Path.GetFullPath(hostWx3)), "预览态下依赖目录名兜底仍绕开 WeChat Files");
+                    TestAssert.False(confirmedPvPaths.Contains(Path.GetFullPath(hostWx4)), "预览态下依赖目录名兜底仍绕开 xwechat_files");
+                    TestAssert.False(confirmedPvPaths.Contains(Path.GetFullPath(hostQq)), "预览态下依赖目录名兜底仍绕开 Tencent Files");
                 }
 
                 // 验证聊天目录原文件全部原地保留未动
@@ -3918,6 +4054,363 @@ namespace SlideKeeper.Agent.Tests
             }
             finally
             {
+                AgentLog.Reset();
+                TryDeleteDirectory(tempDir);
+            }
+        }
+
+        private static void Test20_V216Task2DriveSweepPreviewOnlyAndAutoArchiveFolders()
+        {
+            string tempDir = CreateTempSubDir("v216_task2_agent");
+            bool prevGlobalPaused = SerialMoveQueue.Instance.Paused;
+            try
+            {
+                SerialMoveQueue.Instance.Paused = false;
+
+                // 1. 旧配置 DriveSweepConfirmed=true 加载后被清为 false，DriveSweeper 全盘永远只产预览、入队数为 0
+                string legacyLib = Path.Combine(tempDir, "LegacyLib");
+                string legacyCfgDir = Path.Combine(legacyLib, "_Config");
+                string driveDir = Path.Combine(tempDir, "FakeDriveD");
+                Directory.CreateDirectory(legacyCfgDir);
+                Directory.CreateDirectory(driveDir);
+
+                string legacyCfgJson = "{\"LibraryRoot\":\"" + legacyLib.Replace("\\", "\\\\") + "\",\"EnableDriveSweep\":true,\"DriveSweepConfirmed\":true}";
+                File.WriteAllText(Path.Combine(legacyCfgDir, ConfigManager.ConfigFileName), legacyCfgJson, new UTF8Encoding(false));
+
+                ConfigLoadResult loaded = ConfigManager.LoadOrCreateDefaults(legacyCfgDir);
+                TestAssert.False(loaded.Config.DriveSweepConfirmed, "旧配置 DriveSweepConfirmed=true 加载后被清为 false");
+                TestAssert.True(loaded.Config.AutoArchiveFolders != null && loaded.Config.AutoArchiveFolders.Count == 0, "旧配置加载后 AutoArchiveFolders 默认为空列表");
+
+                string driveSlide = Path.Combine(driveDir, "高二化学平衡专练.pptx");
+                WriteDummyFile(driveSlide, 1024, 0x11);
+
+                // 即使强行在内存中置 DriveSweepConfirmed=true，DriveSweeper 仍绝不入队
+                loaded.Config.DriveSweepConfirmed = true;
+                int driveEnqueueCalls = 0;
+                using (var driveSweeper = new DriveSweeper(
+                    loaded.Config,
+                    _ => { driveEnqueueCalls++; return true; },
+                    new[] { driveDir },
+                    Path.Combine(tempDir, "AppDir"),
+                    null,
+                    @"C:\",
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    DriveSweeper.MaxDepth,
+                    DriveSweeper.MaxVisitedEntries,
+                    DriveSweeper.MaxEnqueuedCandidates,
+                    () => new ClassifierEngine(loaded.Rules, null)))
+                {
+                    UserFolderSweeper.SweepSummary dsSummary = driveSweeper.SweepWithSummary();
+                    TestAssert.Equal(0, driveEnqueueCalls, "全盘扫描永远不调用入队委托");
+                    TestAssert.Equal(0, dsSummary.TotalEnqueuedFiles, "全盘扫描 TotalEnqueuedFiles 始终为 0");
+                    TestAssert.Equal(0, driveSweeper.SweepNow(), "全盘扫描 SweepNow() 返回 0");
+                    TestAssert.Equal(1, dsSummary.TotalPreviewCandidates, "全盘扫描正常产生 1 份待确认预览");
+                    TestAssert.True(File.Exists(driveSlide), "全盘扫描不搬运源课件");
+                }
+
+                // 2. 专用投递目录自动归档 + 全套护栏（分类护栏、大小上限、深度上限、黑名单目录名、微信/QQ/库/程序目录排除）
+                string libRoot = Path.Combine(tempDir, "AutoArchiveLib");
+                string cfgDir = Path.Combine(libRoot, "_Config");
+                string appDir = Path.Combine(tempDir, "AutoArchiveApp");
+                string docsDir = Path.Combine(tempDir, "Docs");
+                string dropRoot = Path.Combine(tempDir, "TeacherDrop");
+                string wxRoot = Path.Combine(docsDir, "WeChat Files");
+                string wxSubDrop = Path.Combine(wxRoot, "wx_user1", "FileStorage", "File");
+                string qqRoot = Path.Combine(docsDir, "Tencent Files");
+                string qqSubDrop = Path.Combine(qqRoot, "10001", "FileRecv");
+                string libSubDrop = Path.Combine(libRoot, "数学");
+                string customChatDrop = Path.Combine(tempDir, "CustomChatRoot");
+
+                Directory.CreateDirectory(cfgDir);
+                Directory.CreateDirectory(appDir);
+                Directory.CreateDirectory(dropRoot);
+                Directory.CreateDirectory(wxSubDrop);
+                Directory.CreateDirectory(qqSubDrop);
+                Directory.CreateDirectory(libSubDrop);
+                Directory.CreateDirectory(customChatDrop);
+
+                string dropMath = Path.Combine(dropRoot, "高三数学导数专题.pptx");
+                string dropNestedSub = Path.Combine(dropRoot, "物理组");
+                Directory.CreateDirectory(dropNestedSub);
+                string dropPhysics = Path.Combine(dropNestedSub, "牛顿定律精讲.pptx");
+                string dropUnclassified = Path.Combine(dropRoot, "2026年度工作总结.docx");
+                string dropNonWhitelist = Path.Combine(dropRoot, "备注说明.txt");
+                string dropIgnoredPrefix = Path.Combine(dropRoot, "~$数学临时文件.pptx");
+                string dropOversized = Path.Combine(dropRoot, "高一生物超大视频.pptx");
+                string dropBlacklistSub = Path.Combine(dropRoot, "WeChat Files");
+                Directory.CreateDirectory(dropBlacklistSub);
+                string dropInsideBlacklist = Path.Combine(dropBlacklistSub, "语文古诗词.pptx");
+                string dropDotSub = Path.Combine(dropRoot, ".hidden");
+                Directory.CreateDirectory(dropDotSub);
+                string dropInsideDot = Path.Combine(dropDotSub, "化学反应.pptx");
+                string dropTooDeepDir = Path.Combine(dropRoot, "D1", "D2", "D3");
+                Directory.CreateDirectory(dropTooDeepDir);
+                string dropTooDeepFile = Path.Combine(dropTooDeepDir, "地理气候.pptx");
+
+                string wxSlide = Path.Combine(wxSubDrop, "英语语法微信文件.pptx");
+                string qqSlide = Path.Combine(qqSubDrop, "历史朝代QQ文件.pptx");
+                string libSlide = Path.Combine(libSubDrop, "政治复习库内文件.pptx");
+                string appSlide = Path.Combine(appDir, "数学程序内文件.pptx");
+                string customChatSlide = Path.Combine(customChatDrop, "物理自定义聊天文件.pptx");
+
+                DateTime now = new DateTime(2026, 12, 12, 10, 0, 0);
+                WriteDummyFile(dropMath, 1024, 0x21);
+                WriteDummyFile(dropPhysics, 1024, 0x22);
+                WriteDummyFile(dropUnclassified, 1024, 0x23);
+                WriteDummyFile(dropNonWhitelist, 512, 0x24);
+                WriteDummyFile(dropIgnoredPrefix, 512, 0x25);
+                WriteDummyFile(dropOversized, 1500 * 1024, 0x26);
+                WriteDummyFile(dropInsideBlacklist, 1024, 0x27);
+                WriteDummyFile(dropInsideDot, 1024, 0x28);
+                WriteDummyFile(dropTooDeepFile, 1024, 0x29);
+                WriteDummyFile(wxSlide, 1024, 0x2A);
+                WriteDummyFile(qqSlide, 1024, 0x2B);
+                WriteDummyFile(libSlide, 1024, 0x2C);
+                WriteDummyFile(appSlide, 1024, 0x2D);
+                WriteDummyFile(customChatSlide, 1024, 0x2E);
+
+                string[] allTimestampFiles =
+                {
+                    dropMath, dropPhysics, dropUnclassified, dropNonWhitelist, dropIgnoredPrefix,
+                    dropOversized, dropInsideBlacklist, dropInsideDot, dropTooDeepFile
+                };
+                for (int i = 0; i < allTimestampFiles.Length; i++)
+                {
+                    File.SetCreationTime(allTimestampFiles[i], now);
+                    File.SetLastWriteTime(allTimestampFiles[i], now);
+                }
+
+                ConfigLoadResult autoCfg = ConfigManager.LoadOrCreateDefaults(cfgDir);
+                autoCfg.Config.LibraryRoot = libRoot;
+                autoCfg.Config.MaxFileSizeMB = 1;
+                autoCfg.Config.WatchPaths = new List<WatchPathEntry>
+                {
+                    new WatchPathEntry { Path = customChatDrop, IncludeSubdirectories = true }
+                };
+                autoCfg.Config.AutoArchiveFolders = new List<string>
+                {
+                    dropRoot,
+                    wxSubDrop,
+                    qqSubDrop,
+                    libSubDrop,
+                    appDir,
+                    customChatDrop
+                };
+                ConfigManager.SaveAppConfig(cfgDir, autoCfg.Config);
+
+                // 2a. 暂停时投递目录不入队
+                bool isPausedFlag = true;
+                var pausedEnqueued = new List<string>();
+                using (var pausedSweeper = new UserFolderSweeper(
+                    autoCfg.Config,
+                    p => { pausedEnqueued.Add(p); return true; },
+                    new UserFolderSweeper.ScanRootEntry[0],
+                    appDir,
+                    folder => folder == Environment.SpecialFolder.MyDocuments ? docsDir : string.Empty,
+                    null,
+                    2,
+                    UserFolderSweeper.MaxVisitedEntries,
+                    UserFolderSweeper.MaxEnqueuedCandidates,
+                    () => now,
+                    null,
+                    null,
+                    () => new ClassifierEngine(autoCfg.Rules, null),
+                    null,
+                    () => isPausedFlag))
+                {
+                    UserFolderSweeper.SweepSummary pausedSummary = pausedSweeper.SweepWithSummary();
+                    TestAssert.Equal(0, pausedSummary.TotalEnqueuedFiles, "暂停时投递目录扫描不入队");
+                    TestAssert.Equal(0, pausedEnqueued.Count, "暂停时入队回调零调用");
+                    TestAssert.True(File.Exists(dropMath) && File.Exists(dropPhysics), "暂停时投递目录文件保留原地");
+                }
+
+                // 2b. 取消暂停后正常扫描入队并经 SerialMoveQueue 归档；排除根与未分类/超限/超深全拦住
+                isPausedFlag = false;
+                using (var queue = new SerialMoveQueue(
+                    path => FileSafetyHelper.WaitStable(path, 2, 10),
+                    FileSafetyHelper.IsFileLocked,
+                    () => now,
+                    null))
+                {
+                    queue.Configure(autoCfg.Config, autoCfg.Rules, autoCfg.Schedule);
+                    queue.Start();
+
+                    using (var activeSweeper = new UserFolderSweeper(
+                        autoCfg.Config,
+                        queue.MoveToLibrary,
+                        new UserFolderSweeper.ScanRootEntry[0],
+                        appDir,
+                        folder => folder == Environment.SpecialFolder.MyDocuments ? docsDir : string.Empty,
+                        null,
+                        2,
+                        UserFolderSweeper.MaxVisitedEntries,
+                        UserFolderSweeper.MaxEnqueuedCandidates,
+                        () => now,
+                        null,
+                        null,
+                        queue.GetClassifierSnapshot,
+                        null,
+                        () => isPausedFlag))
+                    {
+                        List<UserFolderSweeper.ScanRootEntry> effectiveRoots = activeSweeper.GetEffectiveAutoArchiveRoots();
+                        TestAssert.Equal(1, effectiveRoots.Count, "投递目录排除库/程序/微信/QQ/自定义聊天根后仅剩 1 个合法投递目录");
+                        TestAssert.Equal(Path.GetFullPath(dropRoot), Path.GetFullPath(effectiveRoots[0].Path), "合法投递目录为 TeacherDrop");
+
+                        UserFolderSweeper.SweepSummary activeSummary = activeSweeper.SweepWithSummary();
+                        TestAssert.Equal(2, activeSummary.TotalEnqueuedFiles, "投递目录仅入队 2 份有效学科课件");
+                        TestAssert.Equal(1, activeSummary.TotalSkippedUnclassifiedFiles, "投递目录分类护栏跳过 1 份未分类课件");
+                        TestAssert.True(queue.WaitForIdle(5000), "SerialMoveQueue 完成投递目录课件归档");
+                    }
+                }
+
+                TestAssert.False(File.Exists(dropMath), "投递目录数学课件已从源目录移走");
+                TestAssert.False(File.Exists(dropPhysics), "投递目录一级子文件夹物理课件已从源目录移走");
+                TestAssert.True(File.Exists(Path.Combine(libRoot, "数学", "2026-12", "1212_高三数学导数专题.pptx")), "投递目录数学课件归档至 数学");
+                TestAssert.True(File.Exists(Path.Combine(libRoot, "物理", "2026-12", "1212_牛顿定律精讲.pptx")), "投递目录物理课件归档至 物理");
+                TestAssert.True(File.Exists(dropUnclassified), "投递目录未分类文件受护栏拦截留在原地");
+                TestAssert.False(Directory.Exists(Path.Combine(libRoot, ClassifierEngine.UnclassifiedSubject)), "投递目录未在课件库生成 其他-未归类");
+                TestAssert.True(File.Exists(dropNonWhitelist), "非白名单 .txt 留在原地");
+                TestAssert.True(File.Exists(dropIgnoredPrefix), "忽略前缀 ~$ 留在原地");
+                TestAssert.True(File.Exists(dropOversized), "超出 MaxFileSizeMB(1MB) 文件留在原地");
+                TestAssert.True(File.Exists(dropInsideBlacklist), "投递目录内 WeChat Files 黑名单子目录文件留在原地");
+                TestAssert.True(File.Exists(dropInsideDot), "投递目录内 .hidden 点子目录文件留在原地");
+                TestAssert.True(File.Exists(dropTooDeepFile), "投递目录超出 MaxDepth=2 深层目录文件留在原地");
+                TestAssert.True(File.Exists(wxSlide), "落在微信存储根内的投递目录不被归档");
+                TestAssert.True(File.Exists(qqSlide), "落在 QQ 存储根内的投递目录不被归档");
+                TestAssert.True(File.Exists(libSlide), "落在课件库根内的投递目录不被归档");
+                TestAssert.True(File.Exists(appSlide), "落在程序目录内的投递目录不被归档");
+                TestAssert.True(File.Exists(customChatSlide), "落在自定义 WatchPath 内的投递目录不被归档");
+
+                // 3. AutoArchiveFolderWatcher 监听防抖与动态更新、护栏及暂停控制
+                string watchDrop = Path.Combine(tempDir, "WatchDrop");
+                Directory.CreateDirectory(watchDrop);
+                string watchSlide = Path.Combine(watchDrop, "化学电离平衡.pptx");
+                string watchUnclass = Path.Combine(watchDrop, "随机杂记.pptx");
+                string watchInsideWx = Path.Combine(watchDrop, "xwechat_files", "数学立体几何.pptx");
+                Directory.CreateDirectory(Path.GetDirectoryName(watchInsideWx));
+                WriteDummyFile(watchSlide, 1024, 0x31);
+                WriteDummyFile(watchUnclass, 1024, 0x32);
+                WriteDummyFile(watchInsideWx, 1024, 0x33);
+
+                var watcherCfg = new AppConfig
+                {
+                    LibraryRoot = libRoot,
+                    DebounceSeconds = 5,
+                    MaxFileSizeMB = 10,
+                    AutoArchiveFolders = new List<string> { watchDrop, wxSubDrop }
+                };
+                bool watcherPaused = false;
+                var watcherEnqueued = new List<string>();
+                using (var watcher = new AutoArchiveFolderWatcher(
+                    watcherCfg,
+                    p => { watcherEnqueued.Add(Path.GetFullPath(p)); return true; },
+                    () => watcherPaused,
+                    () => new ClassifierEngine(autoCfg.Rules, null),
+                    () => new[] { wxRoot },
+                    null,
+                    appDir,
+                    UserFolderSweeper.MaxDepth,
+                    () => now))
+                {
+                    watcher.Start();
+                    TestAssert.Equal(1, watcher.ActiveWatcherCount, "AutoArchiveFolderWatcher 仅对非排除有效投递目录建立 1 个监听");
+
+                    TestAssert.True(watcher.RecordCandidateForDebounce(watchSlide, null, now), "有效学科新课件登记防抖成功");
+                    TestAssert.False(watcher.RecordCandidateForDebounce(watchUnclass, null, now), "未分类新课件被 Watcher 护栏直接拒绝");
+                    TestAssert.False(watcher.RecordCandidateForDebounce(watchInsideWx, null, now), "黑名单子目录新课件被 Watcher 直接拒绝");
+
+                    watcherPaused = true;
+                    TestAssert.Equal(0, watcher.FlushExpiredDebounceEntries(now.AddSeconds(10)), "暂停态下 Watcher 防抖到期绝不入队");
+                    TestAssert.False(watcher.RecordCandidateForDebounce(watchSlide, null, now), "暂停态下 Watcher 不接收新事件入防抖");
+
+                    watcherPaused = false;
+                    TestAssert.True(watcher.RecordCandidateForDebounce(watchSlide, null, now), "恢复后重新登记防抖成功");
+                    TestAssert.Equal(1, watcher.FlushExpiredDebounceEntries(now.AddSeconds(10)), "恢复后到期正常入队 1 份有效课件");
+                    TestAssert.True(watcherEnqueued.Contains(Path.GetFullPath(watchSlide)), "Watcher 入队精确命中 watchSlide");
+
+                    watcher.UpdateFolders(new List<string>());
+                    TestAssert.Equal(0, watcher.ActiveWatcherCount, "清空投递目录后动态关闭全部监听槽");
+                }
+
+                // 4. AgentServiceHost 端到端集成：Paused=true 期间不入队，恢复 Paused=false 后自动触发投递目录归档
+                string hostLib = Path.Combine(tempDir, "HostAutoArchiveLib");
+                string hostCfgDir = Path.Combine(hostLib, "_Config");
+                string hostDrop = Path.Combine(tempDir, "HostDropDir");
+                string hostWxExclude = Path.Combine(tempDir, "HostDocs", "WeChat Files");
+                Directory.CreateDirectory(hostCfgDir);
+                Directory.CreateDirectory(hostDrop);
+                Directory.CreateDirectory(hostWxExclude);
+
+                string hostDropSlide = Path.Combine(hostDrop, "生物遗传规律.pptx");
+                string hostWxSlide = Path.Combine(hostWxExclude, "数学解析几何.pptx");
+                WriteDummyFile(hostDropSlide, 1024, 0x41);
+                WriteDummyFile(hostWxSlide, 1024, 0x42);
+
+                ConfigLoadResult hostLoaded = ConfigManager.LoadOrCreateDefaults(hostCfgDir);
+                hostLoaded.Config.LibraryRoot = hostLib;
+                hostLoaded.Config.AutoArchiveFolders = new List<string> { hostDrop, hostWxExclude };
+                ConfigManager.SaveAppConfig(hostCfgDir, hostLoaded.Config);
+
+                var hostAutoEnqueued = new List<string>();
+                using (var hostAutoDone = new ManualResetEventSlim(false))
+                using (var host = new AgentServiceHost(
+                    hostLib,
+                    null,
+                    null,
+                    null,
+                    new AgentServiceHost.HostTestOverrides
+                    {
+                        UserFolderRootsOverride = new UserFolderSweeper.ScanRootEntry[0],
+                        DriveSweepRootsOverride = new string[0],
+                        AutoArchiveEnqueueOverride = p =>
+                        {
+                            lock (hostAutoEnqueued)
+                            {
+                                hostAutoEnqueued.Add(Path.GetFullPath(p));
+                            }
+                            hostAutoDone.Set();
+                            return true;
+                        },
+                        DriveSweepChatExcludedRootsOverride = () => new[] { hostWxExclude },
+                        UseExplicitDiscoveryOverrides = true,
+                        DocumentsPathOverride = Path.Combine(tempDir, "HostDocs"),
+                        WeChatIniPathOverride = Path.Combine(tempDir, "missing_wx.ini"),
+                        QqUserDataIniPathOverride = Path.Combine(tempDir, "missing_qq.ini"),
+                        FixedDriveRootsOverride = new string[0],
+                        RecentDirOverride = Path.Combine(tempDir, "MissingRecent"),
+                        RemovableDriveScannerOverride = () => new char[0],
+                        DesktopDirectoriesOverride = new string[0],
+                        LibraryDateRepairRunnerOverride = _ => new LibraryDateRepairSummary { Completed = true }
+                    }))
+                {
+                    // 在启动前先置全局暂停，验证启动扫描不入队，恢复后自动触发入队
+                    SerialMoveQueue.Instance.Paused = true;
+                    host.Start();
+                    TestAssert.True(host.IsInitialized, "AgentServiceHost 投递目录测试启动成功");
+                    Thread.Sleep(200);
+                    lock (hostAutoEnqueued)
+                    {
+                        TestAssert.Equal(0, hostAutoEnqueued.Count, "Paused=true 时 Host 启动扫描不对投递目录入队");
+                    }
+
+                    host.Paused = false;
+                    TestAssert.True(hostAutoDone.Wait(5000), "恢复 Paused=false 后 Host 自动触发投递目录入队");
+                    Thread.Sleep(100);
+                    lock (hostAutoEnqueued)
+                    {
+                        TestAssert.Equal(1, hostAutoEnqueued.Count, "Host 仅对合法投递目录内 1 份课件入队");
+                        TestAssert.True(hostAutoEnqueued.Contains(Path.GetFullPath(hostDropSlide)), "Host 投递目录入队命中生物遗传规律.pptx");
+                        TestAssert.False(hostAutoEnqueued.Contains(Path.GetFullPath(hostWxSlide)), "Host 投递目录排除微信存储根内文件");
+                    }
+                }
+            }
+            finally
+            {
+                SerialMoveQueue.Instance.Paused = prevGlobalPaused;
                 AgentLog.Reset();
                 TryDeleteDirectory(tempDir);
             }

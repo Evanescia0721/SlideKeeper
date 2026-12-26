@@ -1,4 +1,4 @@
-// 非系统固定盘全盘安全扫描器：BFS 迭代遍历（最大深度 5、黑名单目录/点目录/属性跳过、单目录异常隔离、BelowNormal 后台串行入队，入队前经 ClassifierEngine 按文件名预判护栏）
+// 非系统固定盘全盘安全扫描器：BFS 迭代遍历（最大深度 5、黑名单目录/点目录/属性跳过、单目录异常隔离、BelowNormal 后台扫描，经 ClassifierEngine 按文件名预判护栏后一律生成待确认预览）
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -15,24 +15,6 @@ namespace SlideKeeper.Agent
         public const int MaxVisitedEntries = 20000;
         public const int MaxEnqueuedCandidates = 5000;
 
-        private static readonly string[] BlacklistedDirectoryNameList =
-        {
-            "$RECYCLE.BIN",
-            "System Volume Information",
-            "Windows",
-            "Program Files",
-            "Program Files (x86)",
-            "ProgramData",
-            "Recovery",
-            "WeChat Files",
-            "xwechat_files",
-            "Tencent Files"
-        };
-
-        private static readonly HashSet<string> BlacklistedDirectoryNames = new HashSet<string>(
-            BlacklistedDirectoryNameList,
-            StringComparer.OrdinalIgnoreCase);
-
         internal sealed class DriveProbeInfo
         {
             public string RootPath { get; set; }
@@ -44,7 +26,6 @@ namespace SlideKeeper.Agent
             () => new ClassifierEngine(ConfigManager.LoadOrCreateDefaults(null).Rules, null));
 
         private readonly AppConfig _config;
-        private readonly Func<string, bool> _enqueueMoveFunc;
         private readonly IEnumerable<string> _rootsOverride;
         private readonly string _appDirectoryOverride;
         private readonly Func<IEnumerable<DriveProbeInfo>> _drivesProvider;
@@ -64,7 +45,6 @@ namespace SlideKeeper.Agent
         private Thread _activeThread;
         private int _isSweeping;
         private volatile bool _disposed;
-        private volatile bool _driveSweepConfirmedOverride;
 
         public event Action<int> PreviewGenerated;
 
@@ -146,7 +126,7 @@ namespace SlideKeeper.Agent
             Func<IEnumerable<string>> extraExcludedDirsProvider = null)
         {
             _config = config ?? new AppConfig();
-            _enqueueMoveFunc = enqueueMoveFunc ?? (_ => false);
+            _ = enqueueMoveFunc;
             _rootsOverride = rootsOverride;
             _appDirectoryOverride = appDirectoryOverride;
             _drivesProvider = drivesProvider ?? EnumerateSystemDrives;
@@ -223,7 +203,7 @@ namespace SlideKeeper.Agent
             return summary != null ? summary.TotalEnqueuedFiles : 0;
         }
 
-        internal UserFolderSweeper.SweepSummary SweepWithSummary()
+        internal UserFolderSweeper.SweepSummary SweepWithSummary(Func<bool> stop = null)
         {
             if (_disposed || !_config.EnableDriveSweep)
             {
@@ -238,7 +218,7 @@ namespace SlideKeeper.Agent
 
             try
             {
-                return ExecuteSweepCore();
+                return ExecuteSweepCore(stop);
             }
             finally
             {
@@ -259,7 +239,7 @@ namespace SlideKeeper.Agent
 
         internal static string GetBlacklistedDirectoryNamesSummary()
         {
-            return string.Join(", ", BlacklistedDirectoryNameList);
+            return AutoArchiveExclusionHelper.GetBlacklistedDirectoryNamesSummary();
         }
 
         private List<string> BuildExcludedSubtrees()
@@ -306,18 +286,7 @@ namespace SlideKeeper.Agent
 
         internal static bool IsBlacklistedDirectoryName(string dirPath)
         {
-            string dirName = SweepPathHelper.ExtractDirectoryName(dirPath);
-            if (string.IsNullOrEmpty(dirName))
-            {
-                return false;
-            }
-
-            if (dirName.StartsWith(".", StringComparison.Ordinal))
-            {
-                return true;
-            }
-
-            return BlacklistedDirectoryNames.Contains(dirName);
+            return AutoArchiveExclusionHelper.IsBlacklistedDirectoryName(dirPath);
         }
 
         internal static string ResolveSystemDriveRoot(string systemDirectoryOverride = null)
@@ -473,51 +442,7 @@ namespace SlideKeeper.Agent
                 Math.Max(0, skippedCount));
         }
 
-        public void SetDriveSweepConfirmed(bool confirmed)
-        {
-            _driveSweepConfirmedOverride = confirmed;
-            if (_config != null)
-            {
-                _config.DriveSweepConfirmed = confirmed;
-            }
-        }
-
-        private bool IsDriveSweepConfirmed()
-        {
-            if (_driveSweepConfirmedOverride || (_config != null && _config.DriveSweepConfirmed))
-            {
-                return true;
-            }
-
-            string libRoot = _config != null ? _config.LibraryRoot : null;
-            if (!string.IsNullOrWhiteSpace(libRoot))
-            {
-                try
-                {
-                    string cfgPath = Path.Combine(libRoot.Trim(), "_Config", ConfigManager.ConfigFileName);
-                    if (File.Exists(cfgPath) &&
-                        JsonFileHelper.TryReadJson(cfgPath, out AppConfig diskCfg) &&
-                        diskCfg != null &&
-                        diskCfg.DriveSweepConfirmed)
-                    {
-                        if (_config != null)
-                        {
-                            _config.DriveSweepConfirmed = true;
-                        }
-
-                        return true;
-                    }
-                }
-                catch
-                {
-                    // 读取失败保守按未确认处理，绝不静默跨盘搬移
-                }
-            }
-
-            return false;
-        }
-
-        private UserFolderSweeper.SweepSummary ExecuteSweepCore()
+        private UserFolderSweeper.SweepSummary ExecuteSweepCore(Func<bool> stop = null)
         {
             UserFolderSweeper.SweepSummary summary = SweepPathHelper.CreateEmptySummary(false);
 
@@ -527,27 +452,25 @@ namespace SlideKeeper.Agent
                 List<UserFolderSweeper.ScanRootEntry> roots = ResolveEffectiveRoots(excludedDirs);
                 ClassifierEngine classifier = ResolveClassifier();
 
-                bool confirmed = IsDriveSweepConfirmed();
-                List<DriveSweepPreviewEntry> previewEntries = confirmed ? null : new List<DriveSweepPreviewEntry>();
+                // 全盘扫描永远仅生成待确认预览，绝不静默直接入队搬运
+                var previewEntries = new List<DriveSweepPreviewEntry>();
 
                 summary = SweepPathHelper.ExecuteSweep(new SweepPathHelper.TraversalOptions
                 {
                     SweeperName = "DriveSweeper",
                     Config = _config,
-                    EnqueueMoveFunc = confirmed ? _enqueueMoveFunc : null,
-                    PreviewCollector = confirmed
-                        ? (Func<string, long, string, bool>)null
-                        : (filePath, sizeBytes, predictedSubject) =>
+                    EnqueueMoveFunc = null,
+                    PreviewCollector = (filePath, sizeBytes, predictedSubject) =>
+                    {
+                        previewEntries.Add(new DriveSweepPreviewEntry
                         {
-                            previewEntries.Add(new DriveSweepPreviewEntry
-                            {
-                                SourcePath = filePath,
-                                Subject = predictedSubject,
-                                SizeBytes = sizeBytes,
-                                ModifiedAt = LibraryIndexManager.FormatTimestamp(TryReadLastWriteTime(filePath))
-                            });
-                            return true;
-                        },
+                            SourcePath = filePath,
+                            Subject = predictedSubject,
+                            SizeBytes = sizeBytes,
+                            ModifiedAt = LibraryIndexManager.FormatTimestamp(TryReadLastWriteTime(filePath))
+                        });
+                        return true;
+                    },
                     ClassificationGuardrail = classifier,
                     Roots = roots,
                     ExcludedDirs = excludedDirs,
@@ -556,32 +479,32 @@ namespace SlideKeeper.Agent
                     EnumerateDirectories = _enumerateDirectories,
                     GetAttributes = _getAttributes,
                     GetFileSize = _getFileSize,
-                    IsDisposed = () => _disposed,
+                    IsDisposed = () => _disposed || (stop != null && stop()),
                     MaxDepth = _maxDepth,
                     MaxVisitedEntries = _maxVisitedEntries,
                     MaxEnqueuedCandidates = _maxEnqueuedCandidates
                 });
 
-                if (!confirmed && previewEntries != null)
-                {
-                    summary.TotalPreviewCandidates = previewEntries.Count;
-                    summary.TotalEnqueuedFiles = 0;
+                // 中断的扫描不得替换或清空用户尚未确认的完整预览。
+                if (_disposed || (stop != null && stop())) return summary;
+                summary.TotalPreviewCandidates = previewEntries.Count;
+                summary.TotalEnqueuedFiles = 0;
 
-                    if (previewEntries.Count > 0)
-                    {
-                        DriveSweepPreviewManager.SavePreview(_config.LibraryRoot, previewEntries, DateTime.Now);
-                        AgentLog.Info(string.Format(
-                            CultureInfo.InvariantCulture,
-                            "DriveSweeper 首次扫描未确认，已生成待确认预览 {0} 份（未触发搬运队列）",
-                            previewEntries.Count));
-                        RaisePreviewGenerated(previewEntries.Count);
-                    }
-                    else
-                    {
-                        DriveSweepPreviewManager.ClearPreview(_config.LibraryRoot);
-                    }
+                if (previewEntries.Count > 0)
+                {
+                    if (!DriveSweepPreviewManager.SavePreview(_config.LibraryRoot, previewEntries, DateTime.Now)) return summary;
+                    AgentLog.Info(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "DriveSweeper 全盘扫描已生成待确认预览 {0} 份（未触发搬运队列）",
+                        previewEntries.Count));
+                    RaisePreviewGenerated(previewEntries.Count);
+                }
+                else
+                {
+                    DriveSweepPreviewManager.ClearPreview(_config.LibraryRoot);
                 }
 
+                summary.Completed = true;
                 AgentLog.Info(SweepPathHelper.FormatSummaryLogLine("DriveSweeper", summary));
                 if (summary.TotalSkippedUnclassifiedFiles > 0)
                 {

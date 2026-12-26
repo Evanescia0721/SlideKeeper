@@ -254,6 +254,40 @@ namespace SlideKeeper.Viewer
         public Color AiAskStripBorder { get; private set; }
         public Color AiAskBadgeBackground { get; private set; }
         public Color AiAskBadgeText { get; private set; }
+
+        // 缩略图选页器三件套语义色板（双皮肤）
+        public Color AiThumbPickerBackground { get; private set; }
+        public Color AiThumbPickerTopBarBackground { get; private set; }
+        public Color AiThumbPickerBottomBarBackground { get; private set; }
+        public Color AiThumbPickerDivider { get; private set; }
+        public Color AiThumbCellBackground { get; private set; }
+        public Color AiThumbCellHoverBackground { get; private set; }
+        public Color AiThumbCellBorder { get; private set; }
+        public Color AiThumbCurrentBackground { get; private set; }
+        public Color AiThumbCurrentBorder { get; private set; }
+        public Color AiThumbPageBadgeBackground { get; private set; }
+        public Color AiThumbPageBadgeText { get; private set; }
+        public Color AiThumbCurrentBadgeBackground { get; private set; }
+        public Color AiThumbCurrentBadgeText { get; private set; }
+        public Color AiThumbCurrentTagBackground { get; private set; }
+        public Color AiThumbCurrentTagText { get; private set; }
+        public Color AiThumbPlaceholderBackground { get; private set; }
+        public Color AiThumbPlaceholderBorder { get; private set; }
+        public Color AiThumbPlaceholderTitleText { get; private set; }
+        public Color AiThumbPlaceholderSubText { get; private set; }
+        public Color AiThumbImageBackground { get; private set; }
+        public Color AiThumbPreviewBorder { get; private set; }
+        public Color AiThumbPreviewTextPaneBackground { get; private set; }
+        public Color AiThumbProgressText { get; private set; }
+        public Color AiThumbProgressCompletedText { get; private set; }
+        public Color AiThumbSecondaryButtonFill { get; private set; }
+        public Color AiThumbSecondaryButtonHoverFill { get; private set; }
+        public Color AiThumbSecondaryButtonBorder { get; private set; }
+        public Color AiThumbSecondaryButtonText { get; private set; }
+        public Color AiThumbSwitchButtonFill { get; private set; }
+        public Color AiThumbSwitchButtonHoverFill { get; private set; }
+        public Color AiThumbSwitchButtonBorder { get; private set; }
+        public Color AiThumbSwitchButtonText { get; private set; }
 #endif
 
         private static AppTheme CreateTealTheme()
@@ -514,7 +548,40 @@ namespace SlideKeeper.Viewer
                 AiAskStripBackground = Color.FromArgb(0xEA, 0xF6, 0xF6),
                 AiAskStripBorder = Color.FromArgb(0xCD, 0xE4, 0xE4),
                 AiAskBadgeBackground = Color.FromArgb(0xD3, 0xEC, 0xEC),
-                AiAskBadgeText = tealDark
+                AiAskBadgeText = tealDark,
+
+                AiThumbPickerBackground = pageBg,
+                AiThumbPickerTopBarBackground = surfaceBg,
+                AiThumbPickerBottomBarBackground = surfaceBg,
+                AiThumbPickerDivider = Color.FromArgb(0xCD, 0xE4, 0xE4),
+                AiThumbCellBackground = surfaceBg,
+                AiThumbCellHoverBackground = Color.FromArgb(0xF8, 0xFC, 0xFC),
+                AiThumbCellBorder = border,
+                AiThumbCurrentBackground = Color.FromArgb(0xEA, 0xF6, 0xF6),
+                AiThumbCurrentBorder = teal,
+                AiThumbPageBadgeBackground = Color.FromArgb(0x24, 0x42, 0x42),
+                AiThumbPageBadgeText = Color.White,
+                AiThumbCurrentBadgeBackground = teal,
+                AiThumbCurrentBadgeText = Color.White,
+                AiThumbCurrentTagBackground = teal,
+                AiThumbCurrentTagText = Color.White,
+                AiThumbPlaceholderBackground = Color.FromArgb(0xEB, 0xF3, 0xF4),
+                AiThumbPlaceholderBorder = Color.FromArgb(0xC5, 0xD8, 0xDA),
+                AiThumbPlaceholderTitleText = secondary,
+                AiThumbPlaceholderSubText = Color.FromArgb(0x7A, 0x8F, 0x91),
+                AiThumbImageBackground = Color.White,
+                AiThumbPreviewBorder = Color.FromArgb(0xCD, 0xE4, 0xE4),
+                AiThumbPreviewTextPaneBackground = surfaceBg,
+                AiThumbProgressText = tealDark,
+                AiThumbProgressCompletedText = tealDark,
+                AiThumbSecondaryButtonFill = surfaceBg,
+                AiThumbSecondaryButtonHoverFill = tealLight,
+                AiThumbSecondaryButtonBorder = border,
+                AiThumbSecondaryButtonText = ink,
+                AiThumbSwitchButtonFill = tealLight,
+                AiThumbSwitchButtonHoverFill = tealLightHover,
+                AiThumbSwitchButtonBorder = Color.FromArgb(0xB8, 0xEF, 0xEA),
+                AiThumbSwitchButtonText = tealDark
 #endif
             };
         }
@@ -777,7 +844,40 @@ namespace SlideKeeper.Viewer
                 AiAskStripBackground = Color.FromArgb(0xF5, 0xEC, 0xDC),
                 AiAskStripBorder = Color.FromArgb(0xE0, 0xCB, 0xA8),
                 AiAskBadgeBackground = Color.FromArgb(0xE8, 0xD6, 0xBC),
-                AiAskBadgeText = clayDark
+                AiAskBadgeText = clayDark,
+
+                AiThumbPickerBackground = pageBg,
+                AiThumbPickerTopBarBackground = pageBg,
+                AiThumbPickerBottomBarBackground = surfaceBg,
+                AiThumbPickerDivider = border,
+                AiThumbCellBackground = surfaceBg,
+                AiThumbCellHoverBackground = Color.FromArgb(0xFB, 0xF7, 0xEE),
+                AiThumbCellBorder = border,
+                AiThumbCurrentBackground = Color.FromArgb(0xFB, 0xF3, 0xEC),
+                AiThumbCurrentBorder = clay,
+                AiThumbPageBadgeBackground = Color.FromArgb(0x3A, 0x2E, 0x20),
+                AiThumbPageBadgeText = Color.White,
+                AiThumbCurrentBadgeBackground = clay,
+                AiThumbCurrentBadgeText = Color.White,
+                AiThumbCurrentTagBackground = clay,
+                AiThumbCurrentTagText = Color.White,
+                AiThumbPlaceholderBackground = Color.FromArgb(0xF1, 0xED, 0xE1),
+                AiThumbPlaceholderBorder = Color.FromArgb(0xD8, 0xD2, 0xC2),
+                AiThumbPlaceholderTitleText = secondary,
+                AiThumbPlaceholderSubText = Color.FromArgb(0x8D, 0x84, 0x70),
+                AiThumbImageBackground = Color.White,
+                AiThumbPreviewBorder = border,
+                AiThumbPreviewTextPaneBackground = surfaceBg,
+                AiThumbProgressText = clayDark,
+                AiThumbProgressCompletedText = Color.FromArgb(0x5A, 0x7D, 0x5A),
+                AiThumbSecondaryButtonFill = Color.White,
+                AiThumbSecondaryButtonHoverFill = sidebarBg,
+                AiThumbSecondaryButtonBorder = Color.FromArgb(0xD8, 0xD2, 0xC2),
+                AiThumbSecondaryButtonText = ink,
+                AiThumbSwitchButtonFill = sidebarBg,
+                AiThumbSwitchButtonHoverFill = Color.FromArgb(0xE5, 0xDF, 0xD2),
+                AiThumbSwitchButtonBorder = Color.FromArgb(0xD8, 0xD2, 0xC2),
+                AiThumbSwitchButtonText = ink
 #endif
             };
         }

@@ -721,6 +721,8 @@ namespace SlideKeeper.Viewer
             private int _cachedEffectiveWidth;
             private bool _layoutDirty = true;
             private int _scrollOffsetY;
+            // 放大可能使末尾暂时无法顶对齐；保留原偏移，直到用户滚动或内容变化。
+            private int? _resizeAnchor;
             private int _contentHeight;
             private int _angleDeg;
             private HitRegion _hoverTarget;
@@ -816,6 +818,7 @@ namespace SlideKeeper.Viewer
                 AiResultScrollMode scrollMode,
                 int ensureTurnVisible = 0)
             {
+                _resizeAnchor = null;
                 _turnsSnapshot.Clear();
                 if (logic != null && logic.CompletedTurns != null)
                 {
@@ -899,6 +902,7 @@ namespace SlideKeeper.Viewer
                 int next = Math.Max(0, Math.Min(maxScroll, _scrollOffsetY + deltaY));
                 if (next != _scrollOffsetY)
                 {
+                    _resizeAnchor = null;
                     _scrollOffsetY = next;
                     SyncScrollBar();
                     Invalidate();
@@ -913,6 +917,7 @@ namespace SlideKeeper.Viewer
                 int clamped = Math.Max(0, Math.Min(maxScroll, offsetY));
                 if (_scrollOffsetY != clamped)
                 {
+                    _resizeAnchor = null;
                     _scrollOffsetY = clamped;
                     SyncScrollBar();
                     Invalidate();
@@ -926,6 +931,7 @@ namespace SlideKeeper.Viewer
                 int maxScroll = Math.Max(0, _contentHeight - viewportH);
                 if (_scrollOffsetY != maxScroll)
                 {
+                    _resizeAnchor = null;
                     _scrollOffsetY = maxScroll;
                     SyncScrollBar();
                     Invalidate();
@@ -1028,6 +1034,11 @@ namespace SlideKeeper.Viewer
             protected override void OnResize(EventArgs eventargs)
             {
                 base.OnResize(eventargs);
+                if (_pendingScrollMode == AiResultScrollMode.Preserve && _pendingEnsureTurnVisible == 0)
+                {
+                    if (!_resizeAnchor.HasValue) _resizeAnchor = _scrollOffsetY;
+                    _scrollOffsetY = _resizeAnchor.Value;
+                }
                 _layoutDirty = true;
                 EnsureLayoutValid();
                 Invalidate();
@@ -1245,6 +1256,7 @@ namespace SlideKeeper.Viewer
 
                 if (_scrollOffsetY != _scrollBar.Value)
                 {
+                    _resizeAnchor = null;
                     _scrollOffsetY = _scrollBar.Value;
                     Invalidate();
                 }
@@ -3875,6 +3887,15 @@ namespace SlideKeeper.Viewer
         public void SetAnimating(bool enabled)
         {
             _bodyCanvas.SetAnimating(enabled);
+        }
+
+        internal int ResultHeaderHeight => _cachedHeaderLayout.HeaderBottom;
+        internal int BodyViewportHeight => _bodyCanvas.ClientSize.Height;
+
+        internal void PageBody(bool down)
+        {
+            int step = AiPanelLayoutHelper.PageStep(BodyViewportHeight);
+            _bodyCanvas.ScrollByDelta(down ? step : -step);
         }
 
         public void ScrollBodyToBottomForTest()

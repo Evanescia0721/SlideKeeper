@@ -3,14 +3,27 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
+using System.IO;
 using System.Windows.Forms;
 using SlideKeeper.Core;
 using SlideKeeper.Core.Models;
 
 namespace SlideKeeper.Viewer
 {
+    internal sealed class AiThumbnailPickerOpenRequest
+    {
+        public string FilePath { get; set; }
+        public string Fingerprint { get; set; }
+        public List<CoursePage> Pages { get; set; }
+        public int CurrentPageNumber { get; set; }
+        public bool UseTextListOnly { get; set; }
+        public AiThumbnailCacheManager CacheManager { get; set; }
+        public AiThumbnailExportCoordinator Coordinator { get; set; }
+        public AiThumbnailExportStatus CoordinatorStatus { get; set; }
+    }
+
     /// <summary>
-    /// 底部半屏 AI 面板（覆盖主窗口下半部约 52%）：态度条、文件名与大触控收起行、范围行、内容区（加载/选页/四动作/四种结果卡与五状态）及追问标签条。
+    /// 可调高度 AI 面板（默认 52%）：态度条、文件名与大触控收起行、范围行、内容区（加载/选页/四动作/四种结果卡与五状态）及追问标签条。
     /// </summary>
     internal sealed class AiAnswerPanel : Panel
     {
@@ -21,7 +34,26 @@ namespace SlideKeeper.Viewer
         private IAiAnswerProvider _answerProvider;
         private readonly Func<string, bool> _hasCachedHistoryProvider;
         private readonly Func<string, int, string, string, AiAnswerRecord> _cachedRecordResolver;
+        private readonly AiAnswerPanelThumbnailSession _thumbnailSession;
         private Func<AiAnswerRequest, AiAnswerProviderResult, bool> _isResultFromCacheResolver;
+        private AiThumbnailCacheManager _thumbnailCacheManager;
+        private AiThumbnailExportCoordinator _thumbnailCoordinator;
+        private Action<Action> _uiDispatcherOverrideForTest;
+        private Func<AiThumbnailPickerOpenRequest, int?> _openPickerFunc;
+        private bool _useThumbnailPicker = true;
+        private bool _prewarmSuspended;
+
+        internal void SetPrewarmSuspended(bool suspended)
+        {
+            if (IsDisposed || Disposing || suspended == _prewarmSuspended) return;
+            _prewarmSuspended = suspended;
+            if (suspended) _thumbnailSession.CancelPendingExport();
+            else _thumbnailSession.TryPrewarmIfInPickPage();
+        }
+        private bool _pickAfterLoad;
+        internal Func<int, bool> ConfirmPageChangeForTest { get; set; }
+        internal CapsuleButton PickerButtonForTest => _headerRow.Picker;
+        internal CapsuleButton ExpandButtonForTest => _headerRow.Expand;
 
         private readonly Timer _slowTimer;
         private int _slowThresholdMs = AiPanelLogic.SlowNetworkThresholdMs;
@@ -42,6 +74,16 @@ namespace SlideKeeper.Viewer
         private readonly AiInputNoticeBarControl _inputNoticeBar;
         private readonly AiInputBarControl _inputBar;
         private bool _syncingInputBar;
+        private double _heightRatio = AiPanelLayoutHelper.PanelHeightRatio;
+        private bool _expanded;
+        private bool _dragging;
+        private int _dragStartY;
+        private int _dragStartHeight;
+        private double _dragStartRatio;
+        private int _minimumPanelHeight;
+        private int _lastHostHeight;
+        private bool _hasFollowUps;
+        private int GripHeight => AiPanelLayoutHelper.ScalePx(DpiHelper.GetScale(this), FontManager.UiScaleFactor, 16);
 
         public event EventHandler PanelCollapsed;
         public event EventHandler PanelStateChanged;
@@ -99,6 +141,16 @@ namespace SlideKeeper.Viewer
 
             Func<string> effectiveConfigDirProvider = configDirProvider
                 ?? (() => ViewerConfigLoader.ResolveConfigDir(ViewerConfigLoader.DetermineInitialLibraryRoot()));
+            _openPickerFunc = OpenThumbnailPickerModalDefault;
+            _thumbnailSession = new AiAnswerPanelThumbnailSession(
+                _logic,
+                effectiveConfigDirProvider,
+                MarshalToUiThread,
+                () => _openPickerFunc,
+                CancelPendingAnswer,
+                SelectPageFromUiInternal,
+                SyncThumbnailFieldsFromSession,
+                ConfirmPageChange);
 
             _extractPagesFunc = extractPagesOverride ?? CoursewarePageExtractor.ExtractPages;
             _loadRunner = loadRunnerOverride ?? new AiPageLoadRunner();
@@ -126,7 +178,9 @@ namespace SlideKeeper.Viewer
             ContextMenuStrip = null;
 
             _headerRow = new HeaderCollapseControl();
-            _headerRow.CollapseClicked += OnHeaderCollapseClicked;
+            _headerRow.CollapseButton.Click += OnHeaderCollapseClicked;
+            _headerRow.Picker.Click += OnPickPageClicked;
+            _headerRow.Expand.Click += OnToggleHeight;
 
             _scopeBar = new ScopeHeaderControl();
             _scopeBar.ScopeButtonClicked += OnScopeButtonClicked;
@@ -324,12 +378,90 @@ namespace SlideKeeper.Viewer
             SyncFromLogic(false);
         }
 
-        public void OpenForSlide(SlideItem item)
+        internal AiThumbnailCacheManager ThumbnailCacheManagerForTest
+        {
+            get { return _thumbnailCacheManager; }
+        }
+
+        internal AiThumbnailExportCoordinator ThumbnailCoordinatorForTest
+        {
+            get { return _thumbnailCoordinator; }
+        }
+
+        internal bool UseThumbnailPickerForTest
+        {
+            get { return _useThumbnailPicker; }
+            set { _useThumbnailPicker = value; }
+        }
+
+        internal bool IsComUnavailableDetectedForTest
+        {
+            get { return _thumbnailSession.IsComUnavailableDetected; }
+        }
+
+        internal void SetThumbnailCacheManagerForTest(AiThumbnailCacheManager cacheManager)
+        {
+            _thumbnailSession.SetCacheManager(cacheManager);
+        }
+
+        internal void SetThumbnailExporterForTest(IAiThumbnailExporter exporter)
+        {
+            _thumbnailSession.SetExporterOverride(exporter);
+        }
+
+        internal void SetThumbnailCoordinatorForTest(AiThumbnailExportCoordinator coordinator)
+        {
+            _thumbnailSession.SetCoordinator(coordinator);
+        }
+
+        internal void SetOpenPickerFuncForTest(Func<AiThumbnailPickerOpenRequest, int?> openPickerFunc)
+        {
+            _openPickerFunc = openPickerFunc ?? OpenThumbnailPickerModalDefault;
+        }
+
+        internal void SetUiDispatcherForTest(Action<Action> dispatcher)
+        {
+            _uiDispatcherOverrideForTest = dispatcher;
+        }
+
+        internal static bool ShouldPrewarmThumbnailsForFile(string filePath, bool hasPages)
+        {
+            return AiAnswerPanelThumbnailSession.ShouldPrewarmThumbnailsForFile(filePath, hasPages);
+        }
+
+        internal static bool ShouldOpenPickerInTextListOnly(
+            string filePath,
+            string fingerprint,
+            AiThumbnailExportStatus coordinatorStatus,
+            bool comUnavailableDetected,
+            string failedThumbnailFingerprint)
+        {
+            return AiAnswerPanelThumbnailSession.ShouldOpenPickerInTextListOnly(
+                filePath,
+                fingerprint,
+                coordinatorStatus,
+                comUnavailableDetected,
+                failedThumbnailFingerprint);
+        }
+
+        public void OpenForSlide(SlideItem item, bool pickPage = false)
         {
             if (item == null || string.IsNullOrWhiteSpace(item.FullPath))
             {
                 return;
             }
+
+            string previousFilePath = _logic.CurrentFilePath;
+            string incomingFilePath = item.FullPath.Trim();
+            if (pickPage && IsOpen && string.Equals(previousFilePath, incomingFilePath, StringComparison.OrdinalIgnoreCase))
+            {
+                if (_logic.State == AiPanelState.Loading) _pickAfterLoad = true;
+                else OpenThumbnailPickerFromUi();
+                return;
+            }
+
+            _pickAfterLoad = pickPage;
+            _thumbnailSession.HandleBeforeOpenSlide(previousFilePath, incomingFilePath);
 
             CancelPendingAnswer();
             bool needsBackgroundLoad = _logic.BeginOpen(item.FullPath, item.Subject);
@@ -339,7 +471,7 @@ namespace SlideKeeper.Viewer
             }
 
             BringToFront();
-            SyncFromLogic();
+            SyncFromLogic(_logic.State != AiPanelState.Result);
 
             if (needsBackgroundLoad)
             {
@@ -355,6 +487,14 @@ namespace SlideKeeper.Viewer
             }
 
             RaiseStateChanged();
+            if (!needsBackgroundLoad) FinishDirectPick();
+        }
+
+        private void FinishDirectPick()
+        {
+            if (!_pickAfterLoad) return;
+            _pickAfterLoad = false;
+            if (Visible && _logic.HasPages && IsOpen && _useThumbnailPicker) OpenThumbnailPickerFromUi();
         }
 
         public void DefocusInput()
@@ -367,8 +507,11 @@ namespace SlideKeeper.Viewer
 
         public void Collapse()
         {
+            _pickAfterLoad = false;
+            Capture = false;
             _loadRunner.CancelPending();
             CancelPendingAnswer();
+            _thumbnailSession.CancelPendingExport();
             if (_inputBar != null && !_inputBar.IsDisposed)
             {
                 _logic.DraftText = _inputBar.DraftText;
@@ -400,14 +543,26 @@ namespace SlideKeeper.Viewer
 
         public AiPanelViewSnapshot ExportSnapshot()
         {
-            return _logic.ExportSnapshot();
+            var snapshot = _logic.ExportSnapshot();
+            snapshot.HeightRatio = _heightRatio;
+            snapshot.IsExpanded = _expanded;
+            return snapshot;
         }
 
         public void RestoreSnapshot(AiPanelViewSnapshot snapshot)
         {
+            _pickAfterLoad = false;
+            string previousFilePath = _logic.CurrentFilePath;
             _loadRunner.CancelPending();
             CancelPendingAnswer();
+            if (snapshot != null)
+            {
+                _heightRatio = snapshot.HeightRatio;
+                _expanded = snapshot.IsExpanded;
+            }
             _logic.RestoreSnapshot(snapshot);
+            _thumbnailSession.HandleSnapshotRestored(previousFilePath, _logic.CurrentFilePath);
+
             Visible = _logic.IsOpen;
             if (Visible)
             {
@@ -468,11 +623,19 @@ namespace SlideKeeper.Viewer
 
         internal void SelectPageFromUi(int pageNumber)
         {
+            SelectPageFromUiInternal(pageNumber);
+        }
+
+        private bool SelectPageFromUiInternal(int pageNumber)
+        {
             if (_logic.SelectPage(pageNumber))
             {
                 SyncFromLogic();
                 RaiseStateChanged();
+                return true;
             }
+
+            return false;
         }
 
         internal void SelectWholeFromUi()
@@ -492,6 +655,16 @@ namespace SlideKeeper.Viewer
                 SyncFromLogic();
                 RaiseStateChanged();
             }
+        }
+
+        internal bool OpenThumbnailPickerFromUi()
+        {
+            if (IsDisposed)
+            {
+                return false;
+            }
+
+            return _thumbnailSession.OpenPickerFromActions();
         }
 
         internal void SelectActionFromUi(AiActionKind kind)
@@ -661,6 +834,96 @@ namespace SlideKeeper.Viewer
             }
         }
 
+        internal void FitToHost(Size host)
+        {
+            if (host.Width <= 0 || host.Height <= 0) return;
+            if (_lastHostHeight != host.Height)
+            {
+                _lastHostHeight = host.Height;
+                if (Visible) LayoutPanelChildren();
+            }
+            // 切换 DPI 或宽度可能使回答标题换行，按实际控件高度再校正一次。
+            for (int i = 0; i < 2; ++i)
+            {
+                AiLayoutRect r = AiPanelLayoutHelper.ComputePanelBounds(
+                    host.Width, host.Height, _heightRatio, _minimumPanelHeight, _expanded);
+                if (Width == r.Width && Height == r.Height && Left == r.X && Top == r.Y) break;
+                SetBounds(r.X, r.Y, r.Width, r.Height);
+            }
+        }
+
+        internal bool TryPageResult(Keys key)
+        {
+            if ((key != Keys.PageUp && key != Keys.PageDown) || !Visible
+                || _logic.State != AiPanelState.Result || InputHasFocus) return false;
+            Form owner = FindForm();
+            if (owner != null && (!owner.Enabled || owner.ActiveControl is TextBoxBase)) return false;
+            _resultView.PageBody(key == Keys.PageDown);
+            return true;
+        }
+
+        private void OnToggleHeight(object sender, EventArgs e)
+        {
+            _expanded = !_expanded;
+            _headerRow.SetExpanded(_expanded);
+            _headerRow.UpdateMetrics();
+            RaiseStateChanged();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left || e.Y >= _headerRow.Top || Parent == null) return;
+            _dragStartY = PointToScreen(e.Location).Y;
+            _dragStartHeight = Height;
+            _dragStartRatio = _heightRatio;
+            _dragging = true;
+            Capture = true;
+            Invalidate();
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            Cursor = _dragging || e.Y < _headerRow.Top ? Cursors.SizeNS : Cursors.Default;
+            if (!_dragging || Parent == null) return;
+            int hostH = Parent.ClientSize.Height;
+            if (hostH <= 0) return;
+            int delta = _dragStartY - PointToScreen(e.Location).Y;
+            int next = Math.Min(hostH, Math.Max(_minimumPanelHeight, _dragStartHeight + delta));
+            if (next == Height) return;
+            _expanded = next == hostH;
+            _heightRatio = _expanded ? _dragStartRatio : (double)next / hostH;
+            _headerRow.SetExpanded(_expanded);
+            FitToHost(Parent.ClientSize);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Left && _dragging) Capture = false;
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!Capture && _dragging)
+            {
+                _dragging = false;
+                Invalidate();
+            }
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (Visible && _inputBar != null && !Disposing)
+            {
+                LayoutPanelChildren();
+                if (Parent != null) FitToHost(Parent.ClientSize);
+            }
+        }
+
         protected override void OnResize(EventArgs eventargs)
         {
             base.OnResize(eventargs);
@@ -680,6 +943,13 @@ namespace SlideKeeper.Viewer
             {
                 g.FillRectangle(borderBrush, 0, 0, Width, topBorderH);
             }
+            int gripW = DpiHelper.Scale(scale, 56);
+            int gripH = DpiHelper.Scale(scale, 4);
+            var grip = new Rectangle((Width - gripW) / 2, topBorderH + (GripHeight - gripH) / 2, gripW, gripH);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var path = ColorHelper.CreateRoundedRectPath(grip, gripH / 2))
+            using (var brush = new SolidBrush(_dragging ? theme.AccentClay : theme.AiCollapseButtonBorder))
+                g.FillPath(brush, path);
         }
 
         protected override void Dispose(bool disposing)
@@ -688,10 +958,13 @@ namespace SlideKeeper.Viewer
             {
                 _loadRunner.CancelPending();
                 CancelPendingAnswer();
+                _thumbnailSession.Dispose();
                 _slowTimer.Tick -= OnSlowTimerTick;
                 _slowTimer.Dispose();
 
-                _headerRow.CollapseClicked -= OnHeaderCollapseClicked;
+                _headerRow.CollapseButton.Click -= OnHeaderCollapseClicked;
+                _headerRow.Picker.Click -= OnPickPageClicked;
+                _headerRow.Expand.Click -= OnToggleHeight;
                 _scopeBar.ScopeButtonClicked -= OnScopeButtonClicked;
                 _pageListControl.PageSelected -= OnPageRowSelected;
                 _actionsScrollPanel.Resize -= OnActionsScrollResize;
@@ -903,12 +1176,24 @@ namespace SlideKeeper.Viewer
             {
                 SyncFromLogic();
                 RaiseStateChanged();
+                FinishDirectPick();
             }
         }
 
         private void MarshalToUiThread(Action uiAction)
         {
-            if (uiAction == null || IsDisposed || !IsHandleCreated)
+            if (uiAction == null || IsDisposed)
+            {
+                return;
+            }
+
+            if (_uiDispatcherOverrideForTest != null)
+            {
+                _uiDispatcherOverrideForTest(uiAction);
+                return;
+            }
+
+            if (!IsHandleCreated)
             {
                 return;
             }
@@ -941,16 +1226,16 @@ namespace SlideKeeper.Viewer
 
         private void SyncFromLogic(AiResultScrollMode scrollMode, int ensureTurnVisible = 0)
         {
-            _headerRow.SetTitle(_logic.FileHeaderTitle);
+            _headerRow.SetState(_logic.FileHeaderTitle, _logic.HasPages && _logic.IsOpen,
+                _logic.CurrentFilePath, _expanded);
             _scopeBar.Visible = _logic.ShowScopeRow;
             if (_logic.ShowScopeRow)
             {
                 string buttonText = _logic.State == AiPanelState.PickPage
                     ? AiPanelLogic.WholeDocumentButtonText
                     : AiPanelLogic.ChangePageButtonText;
-                bool showButton = _logic.State == AiPanelState.PickPage
-                    ? _logic.ShowWholeDocumentButton
-                    : _logic.ShowChangePageButton;
+                bool showButton = _logic.ShowWholeDocumentButton
+                    || (!_useThumbnailPicker && _logic.ShowChangePageButton);
 
                 _scopeBar.UpdateState(
                     _logic.ScopeRowText,
@@ -963,7 +1248,8 @@ namespace SlideKeeper.Viewer
 
             AiFollowUpRowSpec followSpec = _logic.GetFollowUpRowSpec();
             _followUpBar.BindSpec(followSpec);
-            _followUpBar.Visible = followSpec.IsVisible;
+            _hasFollowUps = followSpec.IsVisible;
+            _followUpBar.Visible = _hasFollowUps;
 
             _inputBar.Visible = _logic.ShowInputBar;
             _inputBar.SetEnabled(_logic.IsInputBarEnabled);
@@ -994,6 +1280,11 @@ namespace SlideKeeper.Viewer
                 if (_logic.HighlightedPageNumber > 0)
                 {
                     _pageListControl.EnsurePageVisible(_logic.HighlightedPageNumber);
+                }
+
+                if (!IsDisposed && !_prewarmSuspended)
+                {
+                    _thumbnailSession.TryPrewarmIfInPickPage();
                 }
             }
 
@@ -1030,7 +1321,7 @@ namespace SlideKeeper.Viewer
 
         private void LayoutPanelChildren()
         {
-            if (IsDisposed || Width <= 0 || Height <= 0)
+            if (IsDisposed || Disposing || _inputBar == null || Width <= 0 || Height <= 0)
             {
                 return;
             }
@@ -1040,8 +1331,8 @@ namespace SlideKeeper.Viewer
             int topBorderH = Math.Max(2, DpiHelper.Scale(scale, 2));
             int padX = AiPanelLayoutHelper.ScalePx(scale, uiScale, AiPanelLayoutHelper.PanelPadXLogical);
 
+            _headerRow.SetBounds(0, topBorderH + GripHeight, Width, _headerRow.Height);
             _headerRow.UpdateMetrics();
-            _headerRow.SetBounds(0, topBorderH, Width, _headerRow.Height);
 
             int cursorTop = _headerRow.Bottom;
             if (_scopeBar.Visible)
@@ -1072,22 +1363,38 @@ namespace SlideKeeper.Viewer
                 contentBottom = Math.Max(cursorTop, noticeY - noticeGap);
             }
 
+            int minBody = AiPanelLayoutHelper.ScalePx(scale, uiScale, 96);
+            // 极小窗口在全高下也容不下全部区域时，优先保证正文和输入框可用。
+            if (_hasFollowUps)
+            {
+                _followUpBar.Width = Width;
+                _followUpBar.UpdateMetrics();
+                int hostH = Parent != null ? Parent.ClientSize.Height : int.MaxValue;
+                int fixedH = cursorTop + _resultView.ResultHeaderHeight + _inputBar.Height
+                    + (_inputNoticeBar.Visible ? _inputNoticeBar.Height + 2 * AiPanelLayoutHelper.ScalePx(scale, uiScale, 6) : 0);
+                _followUpBar.Visible = fixedH + _followUpBar.Height + minBody <= hostH;
+            }
             if (_followUpBar.Visible)
             {
-                _followUpBar.UpdateMetrics();
                 int followY = Math.Max(cursorTop, contentBottom - _followUpBar.Height);
                 _followUpBar.SetBounds(0, followY, Width, _followUpBar.Height);
                 contentBottom = followY;
             }
 
-            int contentH = Math.Max(40, contentBottom - cursorTop);
+            int bottomBars = (_inputBar.Visible ? _inputBar.Height : 0)
+                + (_inputNoticeBar.Visible ? _inputNoticeBar.Height + 2 * AiPanelLayoutHelper.ScalePx(scale, uiScale, 6) : 0)
+                + (_followUpBar.Visible ? _followUpBar.Height : 0);
+            int contentH = Math.Max(1, contentBottom - cursorTop);
             _contentHost.SetBounds(0, cursorTop, Width, contentH);
+            _minimumPanelHeight = cursorTop + bottomBars
+                + (_resultView.Visible ? _resultView.ResultHeaderHeight : 0)
+                + minBody;
             LayoutActionsGrid();
         }
 
         private void LayoutActionsGrid()
         {
-            if (!_actionsScrollPanel.Visible && _actionsScrollPanel.ClientSize.Width <= 0)
+            if (!_actionsScrollPanel.Visible)
             {
                 return;
             }
@@ -1129,6 +1436,63 @@ namespace SlideKeeper.Viewer
             Collapse();
         }
 
+        private void OnPickPageClicked(object sender, EventArgs e)
+        {
+            if (_useThumbnailPicker) OpenThumbnailPickerFromUi();
+            else if (_logic.State != AiPanelState.PickPage) ChangePageFromUi();
+        }
+
+        private bool ConfirmPageChange(int page)
+        {
+            if (ConfirmPageChangeForTest != null) return ConfirmPageChangeForTest(page);
+            AppTheme theme = ThemeManager.Current;
+            using (var titleFont = FontManager.CreateFont(19F, FontStyle.Bold))
+            using (var bodyFont = FontManager.CreateFont(16F, FontStyle.Regular))
+            using (var dialog = new Form
+            {
+                Text = "切换页面",
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                StartPosition = FormStartPosition.CenterParent,
+                MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false,
+                BackColor = theme.AiPanelBackground, ForeColor = theme.PrimaryText,
+                AutoScaleMode = AutoScaleMode.None, AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink
+            })
+            {
+                int pad = AiPanelLayoutHelper.ScalePx(DpiHelper.GetScale(this), FontManager.UiScaleFactor, 20);
+                var stack = new FlowLayoutPanel
+                {
+                    AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                    FlowDirection = FlowDirection.TopDown, WrapContents = false, Padding = new Padding(pad)
+                };
+                stack.Controls.Add(new Label { AutoSize = true, Font = titleFont, Text = "切换到第 " + page + " 页？" });
+                stack.Controls.Add(new Label
+                {
+                    AutoSize = true, Font = bodyFont, ForeColor = theme.AiBodyText,
+                    MaximumSize = new Size(Math.Max(240, Math.Min(Width, Screen.FromControl(this).WorkingArea.Width) - 4 * pad), 0),
+                    Margin = new Padding(3, pad / 2, 3, pad),
+                    Text = "切换后会开始新对话，当前问答和草稿将被清空。"
+                });
+                var buttons = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Anchor = AnchorStyles.Right };
+                var cancel = new CapsuleButton { Text = "取消", Font = bodyFont, DialogResult = DialogResult.Cancel };
+                AiSelectionBarPanel.ApplyOutlineStyle(cancel, theme, false);
+                var confirm = new CapsuleButton
+                {
+                    Text = "切换页面", Font = bodyFont, DialogResult = DialogResult.OK,
+                    IsPill = theme.UsePillGeometry, IsSelected = true, BorderThicknessLogical = 0,
+                    SelectedBackColor = theme.AiPrimaryButtonFill, SelectedHoverBackColor = theme.AiPrimaryButtonHoverFill,
+                    SelectedForeColor = theme.AiPrimaryButtonText
+                };
+                buttons.Controls.Add(cancel);
+                buttons.Controls.Add(confirm);
+                stack.Controls.Add(buttons);
+                dialog.Controls.Add(stack);
+                dialog.CancelButton = cancel;
+                dialog.AcceptButton = cancel;
+                return dialog.ShowDialog(FindForm()) == DialogResult.OK;
+            }
+        }
+
         private void OnScopeButtonClicked(object sender, EventArgs e)
         {
             if (_logic.State == AiPanelState.PickPage)
@@ -1137,7 +1501,14 @@ namespace SlideKeeper.Viewer
             }
             else if (_logic.State == AiPanelState.Actions)
             {
-                ChangePageFromUi();
+                if (_useThumbnailPicker)
+                {
+                    OpenThumbnailPickerFromUi();
+                }
+                else
+                {
+                    ChangePageFromUi();
+                }
             }
         }
 
@@ -1224,6 +1595,7 @@ namespace SlideKeeper.Viewer
                 _inputNoticeBar.SetNotice(nextNotice, _logic.IsTurnLimitNoticeActive);
                 _inputNoticeBar.Visible = !string.IsNullOrEmpty(nextNotice);
                 LayoutPanelChildren();
+                RaiseStateChanged();
             }
         }
 
@@ -1236,228 +1608,154 @@ namespace SlideKeeper.Viewer
             }
         }
 
-        internal sealed class HeaderCollapseControl : Control
+        private void SyncThumbnailFieldsFromSession(
+            AiThumbnailCacheManager cacheManager,
+            AiThumbnailExportCoordinator coordinator)
         {
-            private Font _titleFont;
-            private Font _collapseFont;
-            private string _title = string.Empty;
-            private bool _hoverRightZone;
-            private bool _pressedRightZone;
-            private Rectangle _rightTouchZone;
-            private Rectangle _pillRect;
+            _thumbnailCacheManager = cacheManager;
+            _thumbnailCoordinator = coordinator;
+        }
 
-            public event EventHandler CollapseClicked;
+        private int? OpenThumbnailPickerModalDefault(AiThumbnailPickerOpenRequest request)
+        {
+            if (request == null || request.Pages == null || request.Pages.Count == 0)
+            {
+                return null;
+            }
+
+            Form owner = FindForm();
+            using (var picker = new AiPageThumbnailPickerForm(
+                request.FilePath,
+                request.Pages,
+                request.CurrentPageNumber,
+                request.CacheManager,
+                request.Coordinator,
+                request.Fingerprint,
+                owner))
+            {
+                // 保持与后台预热一致的生命周期策略：关闭选页墙后若仍停留在同一课件面板内，
+                // 保留后台导出直到 Collapse() / 切换课件 / Dispose() 再取消，避免重复冷启 COM。
+                picker.CancelExportOnClose = false;
+                if (request.UseTextListOnly)
+                {
+                    picker.ForceTextListOnlyMode(request.CoordinatorStatus);
+                }
+
+                DialogResult result = owner != null && !owner.IsDisposed
+                    ? picker.ShowDialog(owner)
+                    : picker.ShowDialog();
+                if (result == DialogResult.OK && picker.SelectedPageNumber > 0)
+                {
+                    return picker.SelectedPageNumber;
+                }
+
+                return null;
+            }
+        }
+
+        internal sealed class HeaderCollapseControl : Panel
+        {
+            private readonly Label _title;
+            internal readonly CapsuleButton Picker;
+            internal readonly CapsuleButton Expand;
+            internal readonly CapsuleButton CollapseButton;
+            private Font _titleFont;
+            private Font _buttonFont;
+            private bool _showPicker;
+            private string _pickerTitle;
 
             public HeaderCollapseControl()
             {
-                SetStyle(
-                    ControlStyles.AllPaintingInWmPaint
-                    | ControlStyles.UserPaint
-                    | ControlStyles.OptimizedDoubleBuffer
-                    | ControlStyles.ResizeRedraw,
-                    true);
-                SetStyle(ControlStyles.StandardDoubleClick, false);
-
+                DoubleBuffered = true;
                 _titleFont = FontManager.CreateFont(AiPanelLayoutHelper.FileTitleFontSizePt, FontStyle.Bold);
-                _collapseFont = FontManager.CreateFont(AiPanelLayoutHelper.CollapseButtonFontSizePt, FontStyle.Bold);
+                _buttonFont = FontManager.CreateFont(AiPanelLayoutHelper.CollapseButtonFontSizePt, FontStyle.Bold);
+                _title = new Label
+                {
+                    AutoEllipsis = true, UseMnemonic = false, TextAlign = ContentAlignment.MiddleLeft,
+                    Font = _titleFont
+                };
+                Picker = MakeButton("选择 PPT 页面");
+                Expand = MakeButton("放大");
+                CollapseButton = MakeButton(AiPanelLogic.CollapseButtonText);
+                Controls.AddRange(new Control[] { _title, Picker, Expand, CollapseButton });
                 RefreshTheme();
                 UpdateMetrics();
             }
 
-            public void SetTitle(string title)
+            private CapsuleButton MakeButton(string text)
             {
-                string next = title ?? string.Empty;
-                if (!string.Equals(_title, next, StringComparison.Ordinal))
+                return new CapsuleButton
                 {
-                    _title = next;
-                    Invalidate();
-                }
+                    Text = text, Font = _buttonFont, MinHeightLogical = 40, HorizontalPaddingLogical = 14
+                };
+            }
+
+            public void SetState(string title, bool hasPages, string path, bool expanded)
+            {
+                _title.Text = title;
+                _showPicker = hasPages;
+                Picker.Visible = hasPages;
+                _pickerTitle = (path ?? "").EndsWith(".pptx", StringComparison.OrdinalIgnoreCase)
+                    ? "选择 PPT 页面" : "选择页面";
+                Picker.AccessibleName = _pickerTitle;
+                SetExpanded(expanded);
+            }
+
+            public void SetExpanded(bool expanded)
+            {
+                Expand.Text = expanded ? "还原" : "放大";
             }
 
             public void RefreshTheme()
             {
-                BackColor = ThemeManager.Current.AiPanelBackground;
-                Invalidate();
+                AppTheme theme = ThemeManager.Current;
+                BackColor = theme.AiPanelBackground;
+                _title.ForeColor = theme.PrimaryText;
+                AiSelectionBarPanel.ApplyOutlineStyle(Picker, theme, true);
+                AiSelectionBarPanel.ApplyOutlineStyle(Expand, theme, false);
+                AiSelectionBarPanel.ApplyOutlineStyle(CollapseButton, theme, false);
             }
 
             public void RebuildFonts()
             {
-                Font oldTitle = _titleFont;
-                Font oldCollapse = _collapseFont;
-                Font nextTitle = FontManager.CreateFont(AiPanelLayoutHelper.FileTitleFontSizePt, FontStyle.Bold);
-                Font nextCollapse = FontManager.CreateFont(AiPanelLayoutHelper.CollapseButtonFontSizePt, FontStyle.Bold);
-
-                _titleFont = nextTitle;
-                _collapseFont = nextCollapse;
-
-                if (oldTitle != null && !ReferenceEquals(oldTitle, nextTitle)) oldTitle.Dispose();
-                if (oldCollapse != null && !ReferenceEquals(oldCollapse, nextCollapse)) oldCollapse.Dispose();
-
+                Font previousTitle = _titleFont;
+                Font previousButton = _buttonFont;
+                _title.Font = _titleFont = FontManager.CreateFont(AiPanelLayoutHelper.FileTitleFontSizePt, FontStyle.Bold);
+                Picker.Font = Expand.Font = CollapseButton.Font = _buttonFont =
+                    FontManager.CreateFont(AiPanelLayoutHelper.CollapseButtonFontSizePt, FontStyle.Bold);
+                previousTitle.Dispose();
+                previousButton.Dispose();
                 UpdateMetrics();
             }
 
             public void UpdateMetrics()
             {
                 float scale = DpiHelper.GetScale(this);
-                float uiScale = FontManager.UiScaleFactor;
-                int titleH = TextRenderer.MeasureText(
-                    "课件.pptx",
-                    _titleFont,
-                    new Size(int.MaxValue, int.MaxValue),
-                    TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding).Height;
-                int pillH = Math.Max(
-                    AiPanelLayoutHelper.ScalePx(scale, uiScale, 36),
-                    TextRenderer.MeasureText(
-                        AiPanelLogic.CollapseButtonText,
-                        _collapseFont,
-                        new Size(int.MaxValue, int.MaxValue),
-                        TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding).Height
-                    + AiPanelLayoutHelper.ScalePx(scale, uiScale, 12));
-                int padY = AiPanelLayoutHelper.ScalePx(scale, uiScale, 6);
-                int targetH = Math.Max(AiPanelLayoutHelper.ScalePx(scale, uiScale, 44), Math.Max(titleH, pillH) + padY * 2);
-                if (Height != targetH)
+                float ui = FontManager.UiScaleFactor;
+                int gap = AiPanelLayoutHelper.ScalePx(scale, ui, 8);
+                int pad = AiPanelLayoutHelper.ScalePx(scale, ui, AiPanelLayoutHelper.PanelPadXLogical);
+                int y = AiPanelLayoutHelper.ScalePx(scale, ui, 5);
+                int secondary = Math.Max(Expand.ComputePreferredSize().Width, CollapseButton.ComputePreferredSize().Width);
+                int h = Math.Max(Expand.ComputePreferredSize().Height, Picker.ComputePreferredSize().Height);
+                bool compact = Width < AiPanelLayoutHelper.ScalePx(scale, ui, 540);
+                if (compact) pad = gap;
+                Picker.Text = compact ? "选页" : _pickerTitle ?? "选择页面";
+                int count = _showPicker ? 3 : 2;
+                int available = Math.Max(count, Width - pad * 2 - gap * (count - 1));
+                secondary = Math.Min(secondary, available / count);
+                int pickW = _showPicker ? Math.Min(Picker.ComputePreferredSize().Width, available - secondary * 2) : 0;
+                Picker.MinimumSize = Expand.MinimumSize = CollapseButton.MinimumSize = Size.Empty;
+                int right = Width - pad - secondary;
+                CollapseButton.SetBounds(right, y, secondary, h);
+                right -= gap + secondary;
+                Expand.SetBounds(right, y, secondary, h);
+                if (_showPicker)
                 {
-                    Height = targetH;
+                    right -= gap + pickW;
+                    Picker.SetBounds(right, y, pickW, h);
                 }
-
-                UpdateHitZones();
-                Invalidate();
-            }
-
-            protected override void OnResize(EventArgs e)
-            {
-                base.OnResize(e);
-                UpdateHitZones();
-            }
-
-            protected override void OnMouseMove(MouseEventArgs e)
-            {
-                base.OnMouseMove(e);
-                bool inZone = e != null && _rightTouchZone.Contains(e.Location);
-                Cursor = inZone ? Cursors.Hand : Cursors.Default;
-                if (_hoverRightZone != inZone)
-                {
-                    _hoverRightZone = inZone;
-                    Invalidate();
-                }
-            }
-
-            protected override void OnMouseLeave(EventArgs e)
-            {
-                base.OnMouseLeave(e);
-                _hoverRightZone = false;
-                _pressedRightZone = false;
-                Cursor = Cursors.Default;
-                Invalidate();
-            }
-
-            protected override void OnMouseDown(MouseEventArgs e)
-            {
-                base.OnMouseDown(e);
-                if (e != null && e.Button == MouseButtons.Left && _rightTouchZone.Contains(e.Location))
-                {
-                    _pressedRightZone = true;
-                    Invalidate();
-                }
-            }
-
-            protected override void OnMouseUp(MouseEventArgs e)
-            {
-                base.OnMouseUp(e);
-                bool fire = _pressedRightZone && e != null && e.Button == MouseButtons.Left && _rightTouchZone.Contains(e.Location);
-                _pressedRightZone = false;
-                Invalidate();
-
-                if (fire)
-                {
-                    EventHandler handler = CollapseClicked;
-                    if (handler != null)
-                    {
-                        handler(this, EventArgs.Empty);
-                    }
-                }
-            }
-
-            protected override void OnPaint(PaintEventArgs e)
-            {
-                AppTheme theme = ThemeManager.Current;
-                Graphics g = e.Graphics;
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.Clear(theme.AiPanelBackground);
-
-                UpdateHitZones();
-
-                float scale = DpiHelper.GetScale(this);
-                float uiScale = FontManager.UiScaleFactor;
-                int padX = AiPanelLayoutHelper.ScalePx(scale, uiScale, AiPanelLayoutHelper.PanelPadXLogical);
-
-                Color pillFill = _pressedRightZone
-                    ? theme.AiCardPressedBackground
-                    : (_hoverRightZone ? theme.AiCollapseButtonHoverFill : theme.AiCollapseButtonFill);
-                Color pillBorder = _hoverRightZone ? theme.AccentClay : theme.AiCollapseButtonBorder;
-                Color pillText = _hoverRightZone ? theme.AccentClay : theme.AiCollapseButtonText;
-
-                int pillRadius = Math.Max(4, _pillRect.Height / 2);
-                using (GraphicsPath path = ColorHelper.CreateRoundedRectPath(_pillRect, pillRadius))
-                using (var fillBrush = new SolidBrush(pillFill))
-                using (var borderPen = new Pen(pillBorder, Math.Max(1.2f, 1.4f * scale)))
-                {
-                    g.FillPath(fillBrush, path);
-                    g.DrawPath(borderPen, path);
-                }
-
-                Size txtSize = TextRenderer.MeasureText(
-                    g,
-                    AiPanelLogic.CollapseButtonText,
-                    _collapseFont,
-                    new Size(_pillRect.Width, _pillRect.Height),
-                    TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                int triW = AiPanelLayoutHelper.ScalePx(scale, uiScale, 10);
-                int triH = AiPanelLayoutHelper.ScalePx(scale, uiScale, 6);
-                int triGap = AiPanelLayoutHelper.ScalePx(scale, uiScale, 8);
-                int totalInnerW = txtSize.Width + triGap + triW;
-                int innerX = _pillRect.X + Math.Max(4, (_pillRect.Width - totalInnerW) / 2);
-
-                var collapseTxtRect = new Rectangle(innerX, _pillRect.Y, txtSize.Width + 2, _pillRect.Height);
-                TextRenderer.DrawText(
-                    g,
-                    AiPanelLogic.CollapseButtonText,
-                    _collapseFont,
-                    collapseTxtRect,
-                    pillText,
-                    TextFormatFlags.Left
-                    | TextFormatFlags.VerticalCenter
-                    | TextFormatFlags.SingleLine
-                    | TextFormatFlags.NoPrefix
-                    | TextFormatFlags.NoPadding);
-
-                int triX = innerX + txtSize.Width + triGap;
-                int triY = _pillRect.Y + (_pillRect.Height - triH) / 2 + 1;
-                PointF[] triPts = new[]
-                {
-                    new PointF(triX, triY),
-                    new PointF(triX + triW, triY),
-                    new PointF(triX + triW * 0.5f, triY + triH)
-                };
-                using (var triBrush = new SolidBrush(pillText))
-                {
-                    g.FillPolygon(triBrush, triPts);
-                }
-
-                int titleW = Math.Max(40, _pillRect.Left - AiPanelLayoutHelper.ScalePx(scale, uiScale, 16) - padX);
-                var titleRect = new Rectangle(padX, 0, titleW, Height);
-                TextRenderer.DrawText(
-                    g,
-                    _title,
-                    _titleFont,
-                    titleRect,
-                    theme.PrimaryText,
-                    TextFormatFlags.Left
-                    | TextFormatFlags.VerticalCenter
-                    | TextFormatFlags.EndEllipsis
-                    | TextFormatFlags.SingleLine
-                    | TextFormatFlags.NoPrefix
-                    | TextFormatFlags.NoPadding);
+                _title.SetBounds(pad, y, Math.Max(0, right - pad - gap), h);
+                Height = h + y * 2;
             }
 
             protected override void Dispose(bool disposing)
@@ -1465,35 +1763,9 @@ namespace SlideKeeper.Viewer
                 if (disposing)
                 {
                     _titleFont.Dispose();
-                    _collapseFont.Dispose();
+                    _buttonFont.Dispose();
                 }
-
                 base.Dispose(disposing);
-            }
-
-            private void UpdateHitZones()
-            {
-                float scale = DpiHelper.GetScale(this);
-                float uiScale = FontManager.UiScaleFactor;
-                int padX = AiPanelLayoutHelper.ScalePx(scale, uiScale, AiPanelLayoutHelper.PanelPadXLogical);
-                Size txtSize = TextRenderer.MeasureText(
-                    AiPanelLogic.CollapseButtonText,
-                    _collapseFont,
-                    new Size(int.MaxValue, int.MaxValue),
-                    TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                int triW = AiPanelLayoutHelper.ScalePx(scale, uiScale, 10);
-                int triGap = AiPanelLayoutHelper.ScalePx(scale, uiScale, 8);
-                int innerPadX = AiPanelLayoutHelper.ScalePx(scale, uiScale, 18);
-                int pillW = Math.Max(AiPanelLayoutHelper.ScalePx(scale, uiScale, 100), txtSize.Width + triGap + triW + innerPadX * 2);
-                int pillH = Math.Max(AiPanelLayoutHelper.ScalePx(scale, uiScale, 36), txtSize.Height + AiPanelLayoutHelper.ScalePx(scale, uiScale, 12));
-                int pillX = Math.Max(padX, Width - padX - pillW);
-                int pillY = Math.Max(2, (Height - pillH) / 2);
-                _pillRect = new Rectangle(pillX, pillY, pillW, pillH);
-
-                // 整行右段可点（右 45% 整条触控热区）
-                int zoneX = Math.Min(_pillRect.Left - AiPanelLayoutHelper.ScalePx(scale, uiScale, 24), (int)Math.Round(Width * 0.55));
-                zoneX = Math.Max(0, zoneX);
-                _rightTouchZone = new Rectangle(zoneX, 0, Math.Max(1, Width - zoneX), Math.Max(1, Height));
             }
         }
 
@@ -2747,6 +3019,614 @@ namespace SlideKeeper.Viewer
                 }
 
                 base.Dispose(disposing);
+            }
+        }
+    }
+
+    /// <summary>
+    /// AI 面板缩略图预热、选页器调度与取消生命周期的纯逻辑协调器（不继承 WinForms Control，可直接无头单测）。
+    /// </summary>
+    internal sealed class AiAnswerPanelThumbnailSession : IDisposable
+    {
+        private readonly AiPanelLogic _logic;
+        private readonly Func<string> _configDirProvider;
+        private readonly Action<Action> _uiDispatcher;
+        private readonly Func<Func<AiThumbnailPickerOpenRequest, int?>> _openPickerFuncProvider;
+        private readonly Action _cancelPendingAnswer;
+        private readonly Func<int, bool> _confirmPageSelection;
+        private readonly Func<int, bool> _confirmPageChange;
+        private readonly Action<AiThumbnailCacheManager, AiThumbnailExportCoordinator> _syncFields;
+        private readonly object _stateSync = new object();
+
+        private readonly HashSet<string> _timedOutFingerprints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private AiThumbnailCacheManager _cacheManager;
+        private AiThumbnailExportCoordinator _coordinator;
+        private AiThumbnailExportCoordinator _subscribedCoordinator;
+        private bool _ownsCoordinator;
+        private IAiThumbnailExporter _exporterOverride;
+        private bool _isOpeningPicker;
+        private bool _comUnavailableDetected;
+        private string _failedThumbnailFingerprint = string.Empty;
+        private bool _disposed;
+
+        public AiAnswerPanelThumbnailSession(
+            AiPanelLogic logic,
+            Func<string> configDirProvider,
+            Action<Action> uiDispatcher,
+            Func<Func<AiThumbnailPickerOpenRequest, int?>> openPickerFuncProvider,
+            Action cancelPendingAnswer,
+            Func<int, bool> confirmPageSelection,
+            Action<AiThumbnailCacheManager, AiThumbnailExportCoordinator> syncFields,
+            Func<int, bool> confirmPageChange = null)
+        {
+            if (logic == null)
+            {
+                throw new ArgumentNullException("logic");
+            }
+
+            _logic = logic;
+            _configDirProvider = configDirProvider
+                ?? (() => ViewerConfigLoader.ResolveConfigDir(ViewerConfigLoader.DetermineInitialLibraryRoot()));
+            _uiDispatcher = uiDispatcher ?? (action => { if (action != null) { action(); } });
+            _openPickerFuncProvider = openPickerFuncProvider;
+            _cancelPendingAnswer = cancelPendingAnswer;
+            _confirmPageSelection = confirmPageSelection ?? (p => _logic.SelectPage(p));
+            _syncFields = syncFields;
+            _confirmPageChange = confirmPageChange;
+        }
+
+        public AiThumbnailCacheManager CacheManager
+        {
+            get { return _cacheManager; }
+        }
+
+        public AiThumbnailExportCoordinator Coordinator
+        {
+            get { return _coordinator; }
+        }
+
+        public bool IsComUnavailableDetected
+        {
+            get
+            {
+                lock (_stateSync)
+                {
+                    return _comUnavailableDetected;
+                }
+            }
+        }
+
+        public void SetCacheManager(AiThumbnailCacheManager cacheManager)
+        {
+            _cacheManager = cacheManager;
+            NotifyFieldsChanged();
+        }
+
+        public void SetExporterOverride(IAiThumbnailExporter exporter)
+        {
+            _exporterOverride = exporter;
+            lock (_stateSync)
+            {
+                _comUnavailableDetected = false;
+                _failedThumbnailFingerprint = string.Empty;
+                _timedOutFingerprints.Clear();
+            }
+
+            if (_coordinator != null && _ownsCoordinator)
+            {
+                DetachCoordinatorEvents();
+                _coordinator.Cancel();
+                _coordinator.Dispose();
+                _coordinator = null;
+                _ownsCoordinator = false;
+                NotifyFieldsChanged();
+            }
+        }
+
+        public void SetCoordinator(AiThumbnailExportCoordinator coordinator)
+        {
+            lock (_stateSync)
+            {
+                _comUnavailableDetected = false;
+                _failedThumbnailFingerprint = string.Empty;
+                _timedOutFingerprints.Clear();
+            }
+
+            if (_coordinator != null && !ReferenceEquals(_coordinator, coordinator))
+            {
+                DetachCoordinatorEvents();
+                if (_ownsCoordinator)
+                {
+                    _coordinator.Cancel();
+                    _coordinator.Dispose();
+                }
+            }
+
+            _coordinator = coordinator;
+            _ownsCoordinator = false;
+            AttachCoordinatorEvents(coordinator);
+            NotifyFieldsChanged();
+        }
+
+        public void HandleBeforeOpenSlide(string previousFilePath, string incomingFilePath)
+        {
+            bool switchingFile = !string.IsNullOrWhiteSpace(previousFilePath)
+                && !string.Equals(previousFilePath, incomingFilePath, StringComparison.OrdinalIgnoreCase);
+            if (!switchingFile)
+            {
+                return;
+            }
+
+            CancelPendingExport();
+            lock (_stateSync)
+            {
+                _failedThumbnailFingerprint = string.Empty;
+            }
+        }
+
+        public void HandleSnapshotRestored(string previousFilePath, string restoredFilePath)
+        {
+            bool switchingFile = !string.IsNullOrWhiteSpace(previousFilePath)
+                && !string.Equals(previousFilePath, restoredFilePath, StringComparison.OrdinalIgnoreCase);
+            if (_logic.State == AiPanelState.Closed || switchingFile)
+            {
+                CancelPendingExport();
+                if (switchingFile)
+                {
+                    lock (_stateSync)
+                    {
+                        _failedThumbnailFingerprint = string.Empty;
+                    }
+                }
+            }
+        }
+
+        public void TryPrewarmIfInPickPage()
+        {
+            if (_disposed || _logic.State != AiPanelState.PickPage || !_logic.HasPages)
+            {
+                return;
+            }
+
+            string filePath = _logic.CurrentFilePath;
+            if (!ShouldPrewarmThumbnailsForFile(filePath, _logic.HasPages))
+            {
+                return;
+            }
+
+            if (_coordinator != null)
+            {
+                RecordCoordinatorStatus(_coordinator.GetStatusSnapshot());
+            }
+
+            lock (_stateSync)
+            {
+                if (_comUnavailableDetected)
+                {
+                    return;
+                }
+            }
+
+            string fingerprint;
+            if (!FileFingerprintHelper.TryComputeFingerprint(filePath, out fingerprint)
+                || !AiThumbnailCacheManager.IsValidFingerprint(fingerprint))
+            {
+                return;
+            }
+
+            string normalizedFp = fingerprint.Trim();
+            lock (_stateSync)
+            {
+                if (_timedOutFingerprints.Contains(normalizedFp)
+                    || (!string.IsNullOrWhiteSpace(_failedThumbnailFingerprint)
+                        && string.Equals(_failedThumbnailFingerprint, normalizedFp, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return;
+                }
+            }
+
+            if (_coordinator != null && _coordinator.IsFingerprintTimedOut(normalizedFp))
+            {
+                return;
+            }
+
+            int priorityPage = _logic.HighlightedPageNumber > 0
+                ? _logic.HighlightedPageNumber
+                : (_logic.Pages.Count > 0 ? _logic.Pages[0].PageNumber : 1);
+
+            AiThumbnailExportCoordinator coordinator = EnsureCoordinator();
+            coordinator.EnsureStarted(filePath, fingerprint, _logic.Pages.Count, priorityPage);
+        }
+
+        public bool OpenPickerFromActions()
+        {
+            if (_disposed || _isOpeningPicker)
+            {
+                return false;
+            }
+
+            if (!_logic.IsOpen || _logic.State == AiPanelState.Loading || !_logic.HasPages)
+            {
+                return false;
+            }
+
+            string filePath = _logic.CurrentFilePath;
+            string fingerprint = string.Empty;
+            if (ShouldPrewarmThumbnailsForFile(filePath, _logic.HasPages))
+            {
+                FileFingerprintHelper.TryComputeFingerprint(filePath, out fingerprint);
+            }
+
+            AiThumbnailExportStatus statusSnapshot = _coordinator != null
+                ? _coordinator.GetStatusSnapshot()
+                : null;
+            RecordCoordinatorStatus(statusSnapshot);
+
+            bool comUnavailable;
+            string failedFp;
+            bool sessionTimedOutForFile;
+            lock (_stateSync)
+            {
+                comUnavailable = _comUnavailableDetected;
+                failedFp = _failedThumbnailFingerprint;
+                sessionTimedOutForFile = !string.IsNullOrWhiteSpace(fingerprint)
+                    && _timedOutFingerprints.Contains(fingerprint.Trim());
+            }
+
+            if (!sessionTimedOutForFile && _coordinator != null && _coordinator.IsFingerprintTimedOut(fingerprint))
+            {
+                sessionTimedOutForFile = true;
+            }
+
+            bool useTextListOnly = ShouldOpenPickerInTextListOnly(
+                filePath,
+                fingerprint,
+                statusSnapshot,
+                comUnavailable,
+                failedFp,
+                sessionTimedOutForFile);
+
+            AiThumbnailCacheManager cacheManager;
+            AiThumbnailExportCoordinator coordinator;
+            if (!useTextListOnly)
+            {
+                cacheManager = EnsureCacheManager();
+                coordinator = EnsureCoordinator();
+                statusSnapshot = coordinator.GetStatusSnapshot();
+                RecordCoordinatorStatus(statusSnapshot);
+                lock (_stateSync)
+                {
+                    comUnavailable = _comUnavailableDetected;
+                    failedFp = _failedThumbnailFingerprint;
+                    sessionTimedOutForFile = !string.IsNullOrWhiteSpace(fingerprint)
+                        && _timedOutFingerprints.Contains(fingerprint.Trim());
+                }
+
+                if (!sessionTimedOutForFile && coordinator.IsFingerprintTimedOut(fingerprint))
+                {
+                    sessionTimedOutForFile = true;
+                }
+
+                if (ShouldOpenPickerInTextListOnly(
+                    filePath,
+                    fingerprint,
+                    statusSnapshot,
+                    comUnavailable,
+                    failedFp,
+                    sessionTimedOutForFile))
+                {
+                    useTextListOnly = true;
+                }
+            }
+            else
+            {
+                cacheManager = _cacheManager;
+                coordinator = _coordinator;
+            }
+
+            int currentPage = _logic.SelectedPageNumber > 0
+                ? _logic.SelectedPageNumber
+                : (_logic.HighlightedPageNumber > 0
+                    ? _logic.HighlightedPageNumber
+                    : (_logic.Pages.Count > 0 ? _logic.Pages[0].PageNumber : 1));
+
+            var request = new AiThumbnailPickerOpenRequest
+            {
+                FilePath = filePath,
+                Fingerprint = fingerprint ?? string.Empty,
+                Pages = new List<CoursePage>(_logic.Pages),
+                CurrentPageNumber = currentPage,
+                UseTextListOnly = useTextListOnly,
+                CacheManager = cacheManager,
+                Coordinator = coordinator,
+                CoordinatorStatus = statusSnapshot
+            };
+
+            Func<AiThumbnailPickerOpenRequest, int?> opener = _openPickerFuncProvider != null
+                ? _openPickerFuncProvider()
+                : null;
+            if (opener == null)
+            {
+                return false;
+            }
+
+            _isOpeningPicker = true;
+            try
+            {
+                int? picked = opener(request);
+                if (!picked.HasValue || !CanApplyPick(filePath, picked.Value)) return false;
+                int page = picked.Value;
+                if (_logic.State != AiPanelState.PickPage && _logic.EntryMode == AiScopeEntryMode.Page
+                    && page == _logic.SelectedPageNumber) return false;
+
+                // 模态窗体仍处理 UI 回调。用户确认前不取消正在生成的回答，也不清空草稿。
+                bool hasWork = _logic.CompletedTurns.Count > 0 || _logic.PendingTurn != null
+                    || !string.IsNullOrWhiteSpace(_logic.DraftText);
+                if (hasWork && (_confirmPageChange == null || !_confirmPageChange(page))) return false;
+                if (!CanApplyPick(filePath, page)) return false;
+                if (_logic.State != AiPanelState.PickPage)
+                {
+                    _cancelPendingAnswer?.Invoke();
+                    if (!_logic.ChangePage()) return false;
+                }
+                return _confirmPageSelection(page);
+            }
+            finally
+            {
+                _isOpeningPicker = false;
+            }
+        }
+
+        private bool CanApplyPick(string filePath, int page)
+        {
+            return !_disposed && _logic.IsOpen && page > 0
+                && string.Equals(filePath, _logic.CurrentFilePath, StringComparison.OrdinalIgnoreCase)
+                && ContainsPageNumber(page);
+        }
+
+        public void CancelPendingExport()
+        {
+            if (_coordinator != null)
+            {
+                _coordinator.Cancel();
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            CancelPendingExport();
+            DetachCoordinatorEvents();
+            if (_ownsCoordinator && _coordinator != null)
+            {
+                _coordinator.Dispose();
+                _coordinator = null;
+                _ownsCoordinator = false;
+                NotifyFieldsChanged();
+            }
+        }
+
+        public static bool ShouldPrewarmThumbnailsForFile(string filePath, bool hasPages)
+        {
+            if (!hasPages || string.IsNullOrWhiteSpace(filePath))
+            {
+                return false;
+            }
+
+            string ext;
+            try
+            {
+                ext = Path.GetExtension(filePath.Trim()) ?? string.Empty;
+            }
+            catch
+            {
+                return false;
+            }
+
+            return string.Equals(ext, ".pptx", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool ShouldOpenPickerInTextListOnly(
+            string filePath,
+            string fingerprint,
+            AiThumbnailExportStatus coordinatorStatus,
+            bool comUnavailableDetected,
+            string failedThumbnailFingerprint)
+        {
+            return ShouldOpenPickerInTextListOnly(
+                filePath,
+                fingerprint,
+                coordinatorStatus,
+                comUnavailableDetected,
+                failedThumbnailFingerprint,
+                sessionTimedOutForFile: false);
+        }
+
+        public static bool ShouldOpenPickerInTextListOnly(
+            string filePath,
+            string fingerprint,
+            AiThumbnailExportStatus coordinatorStatus,
+            bool comUnavailableDetected,
+            string failedThumbnailFingerprint,
+            bool sessionTimedOutForFile)
+        {
+            if (AiThumbnailPickerLayoutHelper.ShouldUseTextListOnly(filePath, null))
+            {
+                return true;
+            }
+
+            if (comUnavailableDetected || sessionTimedOutForFile)
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(failedThumbnailFingerprint)
+                && !string.IsNullOrWhiteSpace(fingerprint)
+                && string.Equals(failedThumbnailFingerprint.Trim(), fingerprint.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (coordinatorStatus != null)
+            {
+                if (coordinatorStatus.IsComUnavailable)
+                {
+                    return true;
+                }
+
+                if ((coordinatorStatus.ShouldFallbackToTextList || coordinatorStatus.IsTimedOut)
+                    && (coordinatorStatus.IsTimedOut || coordinatorStatus.ReadyCount == 0))
+                {
+                    if (string.IsNullOrWhiteSpace(coordinatorStatus.Fingerprint)
+                        || string.IsNullOrWhiteSpace(fingerprint)
+                        || string.Equals(coordinatorStatus.Fingerprint.Trim(), fingerprint.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private AiThumbnailCacheManager EnsureCacheManager()
+        {
+            if (_cacheManager == null)
+            {
+                string configDir = ResolveConfigDirSafe();
+                _cacheManager = new AiThumbnailCacheManager(configDir);
+                _cacheManager.CleanupStaleTempFiles();
+                NotifyFieldsChanged();
+            }
+
+            return _cacheManager;
+        }
+
+        private AiThumbnailExportCoordinator EnsureCoordinator()
+        {
+            if (_coordinator == null)
+            {
+                AiThumbnailCacheManager cacheManager = EnsureCacheManager();
+                _coordinator = _exporterOverride != null
+                    ? new AiThumbnailExportCoordinator(cacheManager, _uiDispatcher, _exporterOverride)
+                    : new AiThumbnailExportCoordinator(cacheManager, _uiDispatcher);
+                _ownsCoordinator = true;
+                AttachCoordinatorEvents(_coordinator);
+                NotifyFieldsChanged();
+            }
+            else if (!ReferenceEquals(_subscribedCoordinator, _coordinator))
+            {
+                AttachCoordinatorEvents(_coordinator);
+            }
+
+            return _coordinator;
+        }
+
+        private string ResolveConfigDirSafe()
+        {
+            try
+            {
+                string dir = _configDirProvider != null ? _configDirProvider() : string.Empty;
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    return dir;
+                }
+            }
+            catch
+            {
+            }
+
+            return ViewerConfigLoader.ResolveConfigDir(ViewerConfigLoader.DetermineInitialLibraryRoot());
+        }
+
+        private void AttachCoordinatorEvents(AiThumbnailExportCoordinator coordinator)
+        {
+            if (coordinator == null || ReferenceEquals(_subscribedCoordinator, coordinator))
+            {
+                return;
+            }
+
+            DetachCoordinatorEvents();
+            _subscribedCoordinator = coordinator;
+            coordinator.StatusChanged += OnCoordinatorStatusEvent;
+            coordinator.ExportFailed += OnCoordinatorStatusEvent;
+        }
+
+        private void DetachCoordinatorEvents()
+        {
+            if (_subscribedCoordinator == null)
+            {
+                return;
+            }
+
+            _subscribedCoordinator.StatusChanged -= OnCoordinatorStatusEvent;
+            _subscribedCoordinator.ExportFailed -= OnCoordinatorStatusEvent;
+            _subscribedCoordinator = null;
+        }
+
+        private void OnCoordinatorStatusEvent(AiThumbnailExportStatus status)
+        {
+            RecordCoordinatorStatus(status);
+        }
+
+        private void RecordCoordinatorStatus(AiThumbnailExportStatus status)
+        {
+            if (status == null)
+            {
+                return;
+            }
+
+            lock (_stateSync)
+            {
+                if (status.IsComUnavailable)
+                {
+                    _comUnavailableDetected = true;
+                }
+
+                if (status.IsTimedOut && !string.IsNullOrWhiteSpace(status.Fingerprint))
+                {
+                    _timedOutFingerprints.Add(status.Fingerprint.Trim());
+                }
+
+                if ((status.ShouldFallbackToTextList || status.IsTimedOut)
+                    && (status.IsTimedOut || status.ReadyCount == 0)
+                    && !string.IsNullOrWhiteSpace(status.Fingerprint))
+                {
+                    _failedThumbnailFingerprint = status.Fingerprint.Trim();
+                }
+            }
+        }
+
+        private bool ContainsPageNumber(int pageNumber)
+        {
+            if (pageNumber <= 0)
+            {
+                return false;
+            }
+
+            IReadOnlyList<CoursePage> pages = _logic.Pages;
+            for (int i = 0; i < pages.Count; i++)
+            {
+                if (pages[i] != null && pages[i].PageNumber == pageNumber)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private void NotifyFieldsChanged()
+        {
+            Action<AiThumbnailCacheManager, AiThumbnailExportCoordinator> handler = _syncFields;
+            if (handler != null)
+            {
+                handler(_cacheManager, _coordinator);
             }
         }
     }

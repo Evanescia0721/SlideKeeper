@@ -15,6 +15,7 @@ namespace SlideKeeper.Viewer
     public sealed class AiSettingsDialog : Form
     {
         private readonly bool _showModeToggle;
+        private readonly Func<AiCustomSettings, string> _trySaveSettings;
         private readonly CheckBox _useCustomCheckBox;
         private readonly ComboBox _presetComboBox;
         private readonly TextBox _baseUrlTextBox;
@@ -36,8 +37,17 @@ namespace SlideKeeper.Viewer
         private string _currentPresetId;
 
         public AiSettingsDialog(AiCustomSettings initial, bool showModeToggle)
+            : this(initial, showModeToggle, null)
+        {
+        }
+
+        public AiSettingsDialog(
+            AiCustomSettings initial,
+            bool showModeToggle,
+            Func<AiCustomSettings, string> trySaveSettings)
         {
             _showModeToggle = showModeToggle;
+            _trySaveSettings = trySaveSettings;
             AiCustomSettings settings = initial != null ? initial.Clone() : new AiCustomSettings();
             AiProviderPreset preset = AiProviderPresets.Find(settings.PresetId);
             _currentPresetId = preset.Id;
@@ -132,8 +142,9 @@ namespace SlideKeeper.Viewer
             _testResultLabel = new Label
             {
                 AutoSize = false,
-                Location = new Point(inputX + 122, y),
-                Size = new Size(inputWidth - 122, 34),
+                AutoEllipsis = true,
+                Location = new Point(inputX + 122, y - 6),
+                Size = new Size(inputWidth - 122, 46),
                 TextAlign = ContentAlignment.MiddleLeft,
                 ForeColor = ColorHelper.SecondaryText,
                 Text = string.Empty
@@ -147,7 +158,7 @@ namespace SlideKeeper.Viewer
                 Location = new Point(labelX, y),
                 Size = new Size(ClientSize.Width - labelX * 2, 30),
                 ForeColor = ColorHelper.SecondaryText,
-                Text = "Key 只保存在这台电脑的课件库文件夹里，费用走你自己的服务商账户。"
+                Text = "Key 会加密保存在这台电脑的课件库文件夹里，费用走你自己的服务商账户。"
             };
             Controls.Add(noteLabel);
             y += 40;
@@ -159,21 +170,7 @@ namespace SlideKeeper.Viewer
                 Size = new Size(92, 36),
                 FlatStyle = FlatStyle.Flat
             };
-            _saveButton.Click += (s, e) =>
-            {
-                AiCustomSettings candidate = BuildSettingsFromFields();
-                if (_showModeToggle && candidate.UseCustom && !candidate.IsConfigured)
-                {
-                    // 勾了「用自己的 API」却没填完整：拦下，别存出一个界面与实际路由
-                    // 对不上的状态（Neon 复审修复）
-                    _testResultLabel.ForeColor = ColorHelper.ErrorColor;
-                    _testResultLabel.Text = "要用自己的 API，请把接口地址、Key 和模型填完整，或取消勾选。";
-                    return;
-                }
-
-                ResultSettings = candidate;
-                DialogResult = DialogResult.OK;
-            };
+            _saveButton.Click += (s, e) => TryCommitSave();
             Controls.Add(_saveButton);
 
             _cancelButton = new Button
@@ -193,6 +190,51 @@ namespace SlideKeeper.Viewer
         }
 
         public AiCustomSettings ResultSettings { get; private set; }
+
+        internal bool TryCommitSaveForTest(out string statusText, out Color statusColor)
+        {
+            bool saved = TryCommitSave();
+            statusText = _testResultLabel != null ? _testResultLabel.Text : string.Empty;
+            statusColor = _testResultLabel != null ? _testResultLabel.ForeColor : Color.Empty;
+            return saved;
+        }
+
+        private bool TryCommitSave()
+        {
+            AiCustomSettings candidate = BuildSettingsFromFields();
+            if (_showModeToggle && candidate.UseCustom && !candidate.IsConfigured)
+            {
+                // 勾了「用自己的 API」却没填完整：拦下，别存出一个界面与实际路由
+                // 对不上的状态（Neon 复审修复）
+                _testResultLabel.ForeColor = ColorHelper.ErrorColor;
+                _testResultLabel.Text = "要用自己的 API，请把接口地址、Key 和模型填完整，或取消勾选。";
+                return false;
+            }
+
+            if (_trySaveSettings != null)
+            {
+                string saveError = null;
+                try
+                {
+                    saveError = _trySaveSettings(candidate);
+                }
+                catch (Exception ex)
+                {
+                    saveError = "保存 AI 设置失败：" + ex.Message;
+                }
+
+                if (!string.IsNullOrWhiteSpace(saveError))
+                {
+                    _testResultLabel.ForeColor = ColorHelper.ErrorColor;
+                    _testResultLabel.Text = saveError;
+                    return false;
+                }
+            }
+
+            ResultSettings = candidate;
+            DialogResult = DialogResult.OK;
+            return true;
+        }
 
         private static int IndexOfPreset(string presetId)
         {

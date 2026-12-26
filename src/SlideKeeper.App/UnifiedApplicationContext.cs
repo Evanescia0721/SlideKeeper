@@ -100,7 +100,7 @@ namespace SlideKeeper.App
 
             if (!_options.IsAutoStart)
             {
-                ShowMainWindow(false);
+                ShowMainWindow();
             }
         }
 
@@ -206,7 +206,7 @@ namespace SlideKeeper.App
 
                     if (signaled == 1 && _uiMarshalControl.IsHandleCreated && !_uiMarshalControl.IsDisposed)
                     {
-                        _uiMarshalControl.BeginInvoke((MethodInvoker)(() => ShowMainWindow(true)));
+                        _uiMarshalControl.BeginInvoke((MethodInvoker)(() => ShowMainWindow()));
                     }
                 }
                 catch
@@ -219,7 +219,7 @@ namespace SlideKeeper.App
             }
         }
 
-        private void ShowMainWindow(bool triggerUserFolderSweep)
+        private void ShowMainWindow()
         {
             if (_exiting)
             {
@@ -229,12 +229,6 @@ namespace SlideKeeper.App
             try
             {
                 FontManager.Initialize(_options.LibraryRootOverride);
-
-                if (triggerUserFolderSweep)
-                {
-                    _agentHost.SweepUserFoldersNow();
-                    _agentHost.SweepDrivesNow();
-                }
 
                 if (_mainForm == null || _mainForm.IsDisposed)
                 {
@@ -274,12 +268,11 @@ namespace SlideKeeper.App
             _mainForm.AutoCollectGetter = () => !_agentHost.Paused;
             _mainForm.AutoCollectSetter = SetAutoCollectFromMainForm;
             _mainForm.OpenLibraryFolderRequested = () => _agentHost.OpenLibraryDirectory();
-            _mainForm.DriveSweepConfirmedCallback = () => _agentHost.MarkDriveSweepConfirmed();
+            _mainForm.AutoArchiveFoldersChangedCallback = folders => _agentHost.UpdateAutoArchiveFolders(folders);
             _mainForm.ThemeSwitchRequested += OnMainFormThemeSwitchRequested;
             _mainForm.RefreshRequested = () =>
             {
                 _agentHost.SweepUserFoldersNow();
-                _agentHost.SweepDrivesNow();
             };
         }
 
@@ -347,14 +340,14 @@ namespace SlideKeeper.App
 
         private void OnShowWindowMenuClicked(object sender, EventArgs e)
         {
-            ShowMainWindow(true);
+            ShowMainWindow();
         }
 
         private void OnNotifyIconMouseDoubleClick(object sender, MouseEventArgs e)
         {
             if (e == null || e.Button == MouseButtons.Left)
             {
-                ShowMainWindow(true);
+                ShowMainWindow();
             }
         }
 
@@ -367,7 +360,6 @@ namespace SlideKeeper.App
         {
             _agentHost.SweepDesktopNow();
             _agentHost.SweepUserFoldersNow();
-            _agentHost.SweepDrivesNow();
         }
 
         private bool SetAutoCollectFromMainForm(bool enabled)

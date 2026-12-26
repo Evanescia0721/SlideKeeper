@@ -19,6 +19,11 @@ namespace SlideKeeper.Core.Models
 
         [DataMember(Order = 4)]
         public List<DriveSweepPreviewEntry> Items { get; set; }
+
+        // 批次身份：每次 SavePreview 生成新值。确认/忽略必须绑定用户实际看到的那一批，
+        // 扫描在此期间写入的新批次不得被误搬或误清（旧文件无此字段时按内容比对兜底）。
+        [DataMember(Order = 5)]
+        public string BatchId { get; set; }
     }
 
     [DataContract]
@@ -59,6 +64,8 @@ namespace SlideKeeper.Core.Models
         public int SkippedMissingCount { get; set; }
 
         public int SkippedChangedCount { get; set; }
+
+        public int SkippedProtectedCount { get; set; }
 
         public int FailedCount { get; set; }
 

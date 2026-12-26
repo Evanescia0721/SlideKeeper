@@ -35,6 +35,7 @@ namespace SlideKeeper.Agent
             public Func<string, bool> DesktopEnqueueOverride { get; set; }
             public Func<DateTime> NowProviderOverride { get; set; }
             public Func<IEnumerable<string>> DriveSweepChatExcludedRootsOverride { get; set; }
+            public Func<string, bool> AutoArchiveEnqueueOverride { get; set; }
         }
 
         private readonly string _libraryRootOverride;
@@ -46,8 +47,11 @@ namespace SlideKeeper.Agent
 
         private Timer _startupRetryTimer;
         private QqFolderWatcher _qqWatcher;
+        private DownloadFolderWatcher _downloads;
+        private CollectionScheduler _scheduler;
         private DesktopSweeper _desktopSweeper;
         private UserFolderSweeper _userFolderSweeper;
+        private AutoArchiveFolderWatcher _autoArchiveWatcher;
         private DriveSweeper _driveSweeper;
         private UsbRecentCapturer _usbCapturer;
         private IDisposable _deviceWindow;
@@ -58,7 +62,7 @@ namespace SlideKeeper.Agent
         private string _initialConfigDir;
         private bool _started;
         private bool _initialized;
-        private bool _exiting;
+        private volatile bool _exiting;
 
         public event Action<string, string> BalloonNotificationRequested;
 
@@ -128,7 +132,16 @@ namespace SlideKeeper.Agent
         public bool Paused
         {
             get { return SerialMoveQueue.Instance.Paused; }
-            set { SerialMoveQueue.Instance.Paused = value; }
+            set
+            {
+                bool wasPaused = SerialMoveQueue.Instance.Paused;
+                SerialMoveQueue.Instance.Paused = value;
+                if (wasPaused && !value && _initialized && !_exiting)
+                {
+                    _downloads?.RequestCatchup();
+                    SweepUserFoldersNow();
+                }
+            }
         }
 
         public void Start()
@@ -216,7 +229,7 @@ namespace SlideKeeper.Agent
                     return false;
                 }
 
-                return _userFolderSweeper.StartBackgroundSweep();
+                return _scheduler?.Request(ScanScope.User) ?? _userFolderSweeper.StartBackgroundSweep();
             }
             catch (Exception ex)
             {
@@ -239,7 +252,7 @@ namespace SlideKeeper.Agent
                     return false;
                 }
 
-                return _driveSweeper.StartBackgroundSweep();
+                return _scheduler?.Request(ScanScope.Drives) ?? _driveSweeper.StartBackgroundSweep();
             }
             catch (Exception ex)
             {
@@ -405,6 +418,10 @@ namespace SlideKeeper.Agent
                 AgentLog.Info("SlideKeeper 后台服务初始化启动: ExeDir=" + exeDir + ", LibraryRoot=" + realLibraryRoot);
 
                 CleanupLibraryStaleParts(realLibraryRoot);
+                DateTime startupNow = _testOverrides != null && _testOverrides.NowProviderOverride != null
+                    ? _testOverrides.NowProviderOverride()
+                    : DateTime.Now;
+                CleanupExpiredDedupeRecycle(realLibraryRoot, startupNow);
 
                 _appConfig = appConfig;
                 _realConfigDir = realConfigDir;
@@ -433,7 +450,7 @@ namespace SlideKeeper.Agent
 
                 Func<string, bool> desktopEnqueue = (_testOverrides != null && _testOverrides.DesktopEnqueueOverride != null)
                     ? _testOverrides.DesktopEnqueueOverride
-                    : SerialMoveQueue.Instance.MoveToLibrary;
+                    : path => !Paused && SerialMoveQueue.Instance.CollectFolder(path, "桌面");
                 _desktopSweeper = (_testOverrides != null && (_testOverrides.DesktopDirectoriesOverride != null || _testOverrides.NowProviderOverride != null))
                     ? new DesktopSweeper(
                         appConfig,
@@ -442,7 +459,7 @@ namespace SlideKeeper.Agent
                         _testOverrides.DesktopDirectoriesOverride,
                         NotifyDesktopAutoSweptFirstTime)
                     : new DesktopSweeper(appConfig, desktopEnqueue, NotifyDesktopAutoSweptFirstTime);
-                _desktopSweeper.Start();
+                // 定时桌面检查由统一巡检线程负责，此处仅保留手动立即整理。
 
                 Func<string, bool> userFolderEnqueue = (_testOverrides != null && _testOverrides.UserFolderEnqueueOverride != null)
                     ? _testOverrides.UserFolderEnqueueOverride
@@ -450,6 +467,14 @@ namespace SlideKeeper.Agent
                 Func<string, bool> userFolderChatEnqueue = (_testOverrides != null && _testOverrides.UserFolderChatEnqueueOverride != null)
                     ? _testOverrides.UserFolderChatEnqueueOverride
                     : SerialMoveQueue.Instance.CopyToLibrary;
+                Func<string, bool> autoArchiveEnqueue = (_testOverrides != null && _testOverrides.AutoArchiveEnqueueOverride != null)
+                    ? _testOverrides.AutoArchiveEnqueueOverride
+                    : (_testOverrides != null ? userFolderEnqueue
+                        : new Func<string, bool>(path => SerialMoveQueue.Instance.CollectFolder(path, "投递目录")));
+                Func<IEnumerable<string>> driveChatExclusionsProvider = (_testOverrides != null && _testOverrides.DriveSweepChatExcludedRootsOverride != null)
+                    ? _testOverrides.DriveSweepChatExcludedRootsOverride
+                    : (() => BuildDriveSweepExcludedChatRoots(_qqWatcher, _testOverrides));
+
                 _userFolderSweeper = new UserFolderSweeper(
                     appConfig,
                     userFolderEnqueue,
@@ -462,17 +487,28 @@ namespace SlideKeeper.Agent
                     UserFolderSweeper.MaxEnqueuedCandidates,
                     _testOverrides != null ? _testOverrides.NowProviderOverride : null,
                     NotifyDesktopAutoSweptFirstTime,
-                    userFolderChatEnqueue);
+                    userFolderChatEnqueue,
+                    () => SerialMoveQueue.Instance.GetClassifierSnapshot(),
+                    driveChatExclusionsProvider,
+                    () => Paused,
+                    autoArchiveEnqueue);
+                if (_testOverrides == null) _userFolderSweeper.HasVerifiedCopy = SerialMoveQueue.Instance.HasVerifiedCopy;
 
-                Func<string, bool> driveEnqueue = (_testOverrides != null && _testOverrides.DriveSweepEnqueueOverride != null)
-                    ? _testOverrides.DriveSweepEnqueueOverride
-                    : SerialMoveQueue.Instance.MoveToLibrary;
-                Func<IEnumerable<string>> driveChatExclusionsProvider = (_testOverrides != null && _testOverrides.DriveSweepChatExcludedRootsOverride != null)
-                    ? _testOverrides.DriveSweepChatExcludedRootsOverride
-                    : (() => BuildDriveSweepExcludedChatRoots(_qqWatcher, _testOverrides));
+                _autoArchiveWatcher = new AutoArchiveFolderWatcher(
+                    appConfig,
+                    autoArchiveEnqueue,
+                    () => Paused,
+                    () => SerialMoveQueue.Instance.GetClassifierSnapshot(),
+                    driveChatExclusionsProvider,
+                    () => SweepUserFoldersNow(),
+                    exeDir);
+                _autoArchiveWatcher.Start();
+
                 _driveSweeper = new DriveSweeper(
                     appConfig,
-                    driveEnqueue,
+                    (_testOverrides != null && _testOverrides.DriveSweepEnqueueOverride != null)
+                        ? _testOverrides.DriveSweepEnqueueOverride
+                        : SerialMoveQueue.Instance.MoveToLibrary,
                     _testOverrides != null ? _testOverrides.DriveSweepRootsOverride : null,
                     exeDir,
                     null,
@@ -507,6 +543,22 @@ namespace SlideKeeper.Agent
                 }
 
                 _libraryRoot = realLibraryRoot;
+                if (_testOverrides == null)
+                {
+                    try
+                    {
+                        _downloads = new DownloadFolderWatcher(appConfig,
+                            path => SerialMoveQueue.Instance.CollectDownload(path, true),
+                            () => Paused, null, path => SerialMoveQueue.Instance.CollectDownload(path, false));
+                        _downloads.Start();
+                    }
+                    catch (Exception ex)
+                    {
+                        AgentLog.Error("下载目录监听启动失败，保留常规巡检", ex);
+                    }
+                    _scheduler = new CollectionScheduler(realConfigDir, () => Paused || _exiting,
+                        () => appConfig.EnableDriveSweep, RunScheduledScan);
+                }
                 _initialized = true;
                 AgentLog.Info("SlideKeeper 后台所有监听服务已就绪");
                 LogStartupMountedPaths(appConfig);
@@ -523,9 +575,13 @@ namespace SlideKeeper.Agent
                     }
                 }
 
-                // 服务就绪后异步触发一次用户目录补扫与非系统盘全盘安全扫描，不阻塞托盘/界面启动
-                SweepUserFoldersNow();
-                SweepDrivesNow();
+                // 首次巡检由调度器错开启动，全盘预览只在空闲时进行。
+                if (_scheduler != null) _scheduler.Start();
+                else
+                {
+                    SweepUserFoldersNow();
+                    SweepDrivesNow();
+                }
 
                 return true;
             }
@@ -537,16 +593,22 @@ namespace SlideKeeper.Agent
             }
         }
 
-        public void MarkDriveSweepConfirmed()
+        public void UpdateAutoArchiveFolders(IEnumerable<string> folders)
         {
+            List<string> normalized = AppConfig.NormalizeAutoArchiveFolders(folders);
             if (_appConfig != null)
             {
-                _appConfig.DriveSweepConfirmed = true;
+                _appConfig.AutoArchiveFolders = normalized;
             }
 
-            if (_driveSweeper != null)
+            if (_autoArchiveWatcher != null)
             {
-                _driveSweeper.SetDriveSweepConfirmed(true);
+                _autoArchiveWatcher.UpdateFolders(normalized);
+            }
+
+            if (!Paused && !_exiting && _initialized && normalized.Count > 0)
+            {
+                SweepUserFoldersNow();
             }
         }
 
@@ -712,6 +774,32 @@ namespace SlideKeeper.Agent
             }
         }
 
+        private static void CleanupExpiredDedupeRecycle(string libraryRoot, DateTime now)
+        {
+            try
+            {
+                DedupeRecyclePurgeResult purgeResult = DedupeRecycleManager.PurgeExpired(
+                    libraryRoot,
+                    now,
+                    DedupeRecycleManager.DefaultRetentionDays,
+                    msg => AgentLog.Warn(msg),
+                    syncLogWithoutFolders: true);
+                if (purgeResult.DeletedFiles > 0 || purgeResult.MarkedExpiredRecords > 0)
+                {
+                    AgentLog.Info(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "启动清理过期判重回收项: 删除文件 {0} 个，删除空目录 {1} 个，标记日志过期 {2} 条",
+                        purgeResult.DeletedFiles,
+                        purgeResult.DeletedDirs,
+                        purgeResult.MarkedExpiredRecords));
+                }
+            }
+            catch (Exception ex)
+            {
+                AgentLog.Warn("启动清理过期判重回收项异常: " + ex.Message);
+            }
+        }
+
         private void OnDeviceChangedFromWndProc()
         {
             try
@@ -727,8 +815,21 @@ namespace SlideKeeper.Agent
             }
         }
 
+        private bool RunScheduledScan(ScanScope scope, Func<bool> stop)
+        {
+            if (_exiting || stop()) return false;
+            if (scope == ScanScope.Drives)
+                return _driveSweeper.SweepWithSummary(stop).Completed;
+            if ((scope & ScanScope.Chat) != 0) _qqWatcher?.RefreshTargets();
+            return !stop() && _userFolderSweeper.SweepWithSummary(scope, stop).Completed;
+        }
+
         private void CleanupPartialStartup()
         {
+            _scheduler?.Dispose();
+            _scheduler = null;
+            _downloads?.Dispose();
+            _downloads = null;
             if (_deviceWindow != null)
             {
                 try
@@ -771,6 +872,20 @@ namespace SlideKeeper.Agent
                 }
 
                 _driveSweeper = null;
+            }
+
+            if (_autoArchiveWatcher != null)
+            {
+                try
+                {
+                    _autoArchiveWatcher.Dispose();
+                }
+                catch
+                {
+                    // 忽略
+                }
+
+                _autoArchiveWatcher = null;
             }
 
             if (_userFolderSweeper != null)
@@ -929,7 +1044,7 @@ namespace SlideKeeper.Agent
                 return list;
             }
 
-            List<QqFolderWatcher.WatchTarget> targets = watcher.GetActiveWatchTargetsSnapshot();
+            List<QqFolderWatcher.WatchTarget> targets = watcher.GetActiveWatchTargetsSnapshot(true);
             for (int i = 0; i < targets.Count; i++)
             {
                 QqFolderWatcher.WatchTarget target = targets[i];
@@ -984,6 +1099,14 @@ namespace SlideKeeper.Agent
                 for (int i = 0; i < lines.Count; i++)
                 {
                     AgentLog.Info(lines[i]);
+                }
+
+                List<UserFolderSweeper.ScanRootEntry> autoArchiveRoots = _userFolderSweeper != null
+                    ? _userFolderSweeper.GetEffectiveAutoArchiveRoots()
+                    : new List<UserFolderSweeper.ScanRootEntry>();
+                for (int i = 0; i < autoArchiveRoots.Count; i++)
+                {
+                    AgentLog.Info("[投递目录] " + autoArchiveRoots[i].Path);
                 }
             }
             catch (Exception ex)

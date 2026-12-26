@@ -19,6 +19,7 @@
 
   <ItemGroup>
     <Reference Include="System.Drawing" />
+    <Reference Include="System.Security" />
     <Reference Include="System.Windows.Forms" />
   </ItemGroup>
 
@@ -65,6 +66,13 @@
     <Compile Remove="..\SlideKeeper.Viewer\AiResponseSanitizer.cs" />
     <Compile Remove="..\SlideKeeper.Viewer\AiProviderFactory.cs" />
     <Compile Remove="..\SlideKeeper.Viewer\AiSettingsDialog.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiThumbnailCacheModels.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiThumbnailCacheManager.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiThumbnailComExporter.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiThumbnailExportCoordinator.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiThumbnailGridControl.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiThumbnailPreviewControl.cs" />
+    <Compile Remove="..\SlideKeeper.Viewer\AiPageThumbnailPickerForm.cs" />
   </ItemGroup>
 
   <!-- 自定义 AI 版（SlideKeeperByok=true，v1.6.4）：排除内置中转提供者（含中转地址），

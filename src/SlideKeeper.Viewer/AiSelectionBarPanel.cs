@@ -31,6 +31,7 @@ namespace SlideKeeper.Viewer
         public int DividerHeight;
         public int TotalHeight;
         public AiSelectionBarRect LabelRect;
+        public AiSelectionBarRect PickerRect;
         public AiSelectionBarRect ButtonRect;
     }
 
@@ -56,7 +57,8 @@ namespace SlideKeeper.Viewer
             float uiScaleFactor,
             int buttonWidth,
             int buttonHeight,
-            int labelHeight)
+            int labelHeight,
+            int pickerWidth = 0)
         {
             float safeScale = Math.Max(1.0f, scale);
             float safeUiScale = Math.Max(1.0f, uiScaleFactor);
@@ -77,22 +79,35 @@ namespace SlideKeeper.Viewer
             int totalH = dividerH + contentH;
 
             int minLabelW = ScalePx(safeScale, safeUiScale, 120);
-            if (safeW - padX * 2 < safeBtnW + gap + minLabelW)
+            int compactPad = DpiHelper.Scale(safeScale, 8);
+            bool withPicker = pickerWidth > 0;
+            int buttonsW = safeBtnW + (withPicker ? pickerWidth + gap : 0);
+            if (safeW < buttonsW + minLabelW + gap + padX * 2)
             {
-                padX = Math.Max(DpiHelper.Scale(safeScale, 12), Math.Min(padX, (safeW - safeBtnW - gap - minLabelW) / 2));
-                if (padX < DpiHelper.Scale(safeScale, 8))
-                {
-                    padX = DpiHelper.Scale(safeScale, 8);
-                }
+                padX = compactPad;
+                gap = compactPad;
             }
 
-            int btnX = Math.Max(padX + minLabelW + gap, safeW - padX - safeBtnW);
-            int btnY = dividerH + Math.Max(1, (contentH - safeBtnH) / 2);
-            var buttonRect = new AiSelectionBarRect(btnX, btnY, safeBtnW, safeBtnH);
-
+            int available = Math.Max(1, safeW - 2 * padX);
             int labelH = Math.Max(labelHeight, ScalePx(safeScale, safeUiScale, 32));
-            int labelY = dividerH + Math.Max(1, (contentH - labelH) / 2);
-            int labelW = Math.Max(40, btnX - gap - padX);
+            // 窄窗口先省略文件名，再收紧按钮留白，始终保留两个入口。
+            if (withPicker)
+            {
+                safeBtnW = Math.Min(safeBtnW, Math.Max(1, (available - gap) / 2));
+                pickerWidth = Math.Min(pickerWidth, Math.Max(1, available - safeBtnW - gap));
+            }
+            else
+            {
+                safeBtnW = Math.Min(safeBtnW, available);
+            }
+            int btnX = safeW - padX - safeBtnW;
+            int btnY = dividerH + (contentH - safeBtnH) / 2;
+            var buttonRect = new AiSelectionBarRect(btnX, btnY, safeBtnW, safeBtnH);
+            var pickerRect = withPicker
+                ? new AiSelectionBarRect(btnX - gap - pickerWidth, btnY, pickerWidth, safeBtnH)
+                : new AiSelectionBarRect();
+            int labelY = dividerH + (contentH - labelH) / 2;
+            int labelW = Math.Max(0, (withPicker ? pickerRect.Left : btnX) - gap - padX);
             var labelRect = new AiSelectionBarRect(padX, labelY, labelW, labelH);
 
             return new AiSelectionBarLayoutMetrics
@@ -100,6 +115,7 @@ namespace SlideKeeper.Viewer
                 DividerHeight = dividerH,
                 TotalHeight = totalH,
                 LabelRect = labelRect,
+                PickerRect = pickerRect,
                 ButtonRect = buttonRect
             };
         }
@@ -112,6 +128,8 @@ namespace SlideKeeper.Viewer
     {
         private readonly Label _selectionLabel;
         private readonly CapsuleButton _aiButton;
+        private readonly CapsuleButton _pickerButton;
+        private bool _canPick;
 
         private Font _labelFont;
         private Font _buttonFont;
@@ -119,6 +137,8 @@ namespace SlideKeeper.Viewer
         private string _selectedFileName = string.Empty;
 
         public event EventHandler AiAnswerRequested;
+        public event EventHandler PickPageRequested;
+        internal CapsuleButton PickerButtonForTest => _pickerButton;
 
         public AiSelectionBarPanel()
         {
@@ -158,7 +178,17 @@ namespace SlideKeeper.Viewer
             };
             _aiButton.Click += OnAiButtonClick;
 
+            _pickerButton = new CapsuleButton
+            {
+                Text = "选页提问",
+                Visible = false,
+                MinHeightLogical = AiSelectionBarLayoutHelper.ButtonMinHeightLogical,
+                HorizontalPaddingLogical = 18,
+                Font = _buttonFont
+            };
+            _pickerButton.Click += OnPickerClick;
             Controls.Add(_selectionLabel);
+            Controls.Add(_pickerButton);
             Controls.Add(_aiButton);
 
             RefreshTheme();
@@ -178,6 +208,10 @@ namespace SlideKeeper.Viewer
         public void SetSelectedSlide(SlideItem item)
         {
             string fileName = item != null ? item.FileName : string.Empty;
+            string path = item == null || string.IsNullOrWhiteSpace(item.FullPath) ? fileName : item.FullPath;
+            _canPick = path != null && (path.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".docx", StringComparison.OrdinalIgnoreCase));
+            _pickerButton.Visible = _canPick;
             _selectedFileName = fileName ?? string.Empty;
             _selectionLabel.Text = string.IsNullOrWhiteSpace(_selectedFileName)
                 ? string.Empty
@@ -192,6 +226,7 @@ namespace SlideKeeper.Viewer
             _selectionLabel.BackColor = theme.AiSelectionBarBackground;
             _selectionLabel.ForeColor = theme.AiSelectionBarText;
 
+            ApplyOutlineStyle(_pickerButton, theme, true);
             _aiButton.IsPill = theme.UsePillGeometry;
             _aiButton.CornerRadiusLogical = AiSelectionBarLayoutHelper.ButtonCornerRadiusLogical;
             _aiButton.SelectedBackColor = theme.AiPrimaryButtonFill;
@@ -199,6 +234,18 @@ namespace SlideKeeper.Viewer
             _aiButton.SelectedForeColor = theme.AiPrimaryButtonText;
             _aiButton.Invalidate();
             Invalidate();
+        }
+
+        internal static void ApplyOutlineStyle(CapsuleButton button, AppTheme theme, bool accent)
+        {
+            button.IsPill = theme.UsePillGeometry;
+            button.CornerRadiusLogical = AiSelectionBarLayoutHelper.ButtonCornerRadiusLogical;
+            button.UnselectedBackColor = accent ? theme.AiRowButtonFill : theme.AiCollapseButtonFill;
+            button.UnselectedHoverBackColor = accent ? theme.AiRowButtonHoverFill : theme.AiCollapseButtonHoverFill;
+            button.UnselectedBorderColor = accent ? theme.AiRowButtonBorder : theme.AiCollapseButtonBorder;
+            button.UnselectedHoverBorderColor = accent ? theme.AiRowButtonHoverBorder : theme.AccentClay;
+            button.UnselectedForeColor = accent ? theme.AiRowButtonText : theme.AiCollapseButtonText;
+            button.UnselectedHoverForeColor = accent ? theme.AiRowButtonHoverText : theme.AccentClay;
         }
 
         public void RebuildFonts()
@@ -214,6 +261,7 @@ namespace SlideKeeper.Viewer
 
             _selectionLabel.Font = nextLabel;
             _aiButton.Font = nextBtn;
+            _pickerButton.Font = nextBtn;
 
             if (oldLabel != null && !ReferenceEquals(oldLabel, nextLabel)) oldLabel.Dispose();
             if (oldBtn != null && !ReferenceEquals(oldBtn, nextBtn)) oldBtn.Dispose();
@@ -223,7 +271,14 @@ namespace SlideKeeper.Viewer
 
         public void ApplyLayoutMetrics()
         {
-            _aiButton.UpdateAutoMetrics();
+            if (_aiButton == null || _pickerButton == null) return;
+            bool compact = ClientSize.Width < AiSelectionBarLayoutHelper.ScalePx(
+                DpiHelper.GetScale(this), FontManager.UiScaleFactor, 290);
+            _pickerButton.Text = compact ? "选页" : "选页提问";
+            _pickerButton.AccessibleName = "选页提问";
+            Size ai = _aiButton.ComputePreferredSize();
+            Size pick = _pickerButton.ComputePreferredSize();
+            _aiButton.MinimumSize = _pickerButton.MinimumSize = Size.Empty;
 
             Size labelSize = TextRenderer.MeasureText(
                 string.IsNullOrEmpty(_selectionLabel.Text) ? "已选：《课件》" : _selectionLabel.Text,
@@ -237,9 +292,10 @@ namespace SlideKeeper.Viewer
                 ClientSize.Width,
                 scale,
                 uiScale,
-                _aiButton.Width,
-                _aiButton.Height,
-                labelSize.Height);
+                ai.Width,
+                Math.Max(ai.Height, pick.Height),
+                labelSize.Height,
+                _canPick ? pick.Width : 0);
             _lastMetrics = metrics;
 
             if (Height != metrics.TotalHeight)
@@ -249,6 +305,12 @@ namespace SlideKeeper.Viewer
 
             if (ClientSize.Width > 0)
             {
+                _selectionLabel.Visible = metrics.LabelRect.Width >= DpiHelper.Scale(scale, 64);
+                if (_canPick)
+                {
+                    AiSelectionBarRect r = metrics.PickerRect;
+                    _pickerButton.SetBounds(r.X, r.Y, r.Width, r.Height);
+                }
                 _selectionLabel.SetBounds(
                     metrics.LabelRect.X,
                     metrics.LabelRect.Y,
@@ -289,6 +351,8 @@ namespace SlideKeeper.Viewer
             if (disposing)
             {
                 _aiButton.Click -= OnAiButtonClick;
+                _pickerButton.Click -= OnPickerClick;
+                _pickerButton.Dispose();
                 _aiButton.Dispose();
                 _selectionLabel.Dispose();
                 _labelFont.Dispose();
@@ -296,6 +360,11 @@ namespace SlideKeeper.Viewer
             }
 
             base.Dispose(disposing);
+        }
+
+        private void OnPickerClick(object sender, EventArgs e)
+        {
+            if (_canPick) PickPageRequested?.Invoke(this, EventArgs.Empty);
         }
 
         private void OnAiButtonClick(object sender, EventArgs e)

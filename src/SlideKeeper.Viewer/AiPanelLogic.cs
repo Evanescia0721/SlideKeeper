@@ -222,6 +222,9 @@ namespace SlideKeeper.Viewer
 
     public sealed class AiPanelViewSnapshot
     {
+        // 随主题切换保留窗口内的阅读布局，不写入用户配置。
+        internal double HeightRatio { get; set; } = AiPanelLayoutHelper.PanelHeightRatio;
+        internal bool IsExpanded { get; set; }
         public AiPanelState State { get; set; }
         public AiPanelState ResumeState { get; set; }
         public string CurrentFilePath { get; set; }
@@ -291,6 +294,8 @@ namespace SlideKeeper.Viewer
 
             return new AiPanelViewSnapshot
             {
+                HeightRatio = HeightRatio,
+                IsExpanded = IsExpanded,
                 State = State,
                 ResumeState = ResumeState,
                 CurrentFilePath = CurrentFilePath ?? string.Empty,
@@ -2279,13 +2284,19 @@ namespace SlideKeeper.Viewer
             return (int)Math.Round(scaledByUi * Math.Max(1.0f, scale));
         }
 
-        public static AiLayoutRect ComputePanelBounds(int hostWidth, int hostHeight)
+        public static AiLayoutRect ComputePanelBounds(int hostWidth, int hostHeight,
+            double ratio = PanelHeightRatio, int minimumHeight = 160, bool expanded = false)
         {
-            int safeW = Math.Max(320, hostWidth);
-            int safeH = Math.Max(240, hostHeight);
-            int panelH = Math.Max(160, (int)Math.Round(safeH * PanelHeightRatio));
-            panelH = Math.Min(safeH, panelH);
-            return new AiLayoutRect(0, safeH - panelH, safeW, panelH);
+            int width = Math.Max(0, hostWidth);
+            int height = Math.Max(0, hostHeight);
+            int requested = expanded ? height : (int)Math.Round(height * Math.Max(0, Math.Min(1, ratio)));
+            int panelH = Math.Min(height, Math.Max(minimumHeight, requested));
+            return new AiLayoutRect(0, height - panelH, width, panelH);
+        }
+
+        public static int PageStep(int viewportHeight)
+        {
+            return Math.Max(1, (int)Math.Round(viewportHeight * 0.9));
         }
 
         public static int ComputePageRowHeight(float scale, float uiScaleFactor)

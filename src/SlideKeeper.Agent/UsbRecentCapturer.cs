@@ -35,6 +35,7 @@ namespace SlideKeeper.Agent
 
         private FileSystemWatcher _recentWatcher;
         private Timer _retryTimer;
+        private Timer _recentReconnect;
         private bool _disposed;
 
         public UsbRecentCapturer(AppConfig config, Func<string, bool> enqueueCopyFunc)
@@ -426,13 +427,13 @@ namespace SlideKeeper.Agent
                 };
                 watcher.Created += OnRecentCreated;
                 watcher.Error += OnRecentWatcherError;
-                watcher.EnableRaisingEvents = true;
-
                 _recentWatcher = watcher;
+                watcher.EnableRaisingEvents = true;
                 AgentLog.Info("检测到可移动磁盘，已开始监听 Recent 目录: " + recentDir);
             }
             catch (Exception ex)
             {
+                DisableRecentWatcherLocked();
                 AgentLog.Error("创建 Recent FileSystemWatcher 失败", ex);
             }
         }
@@ -477,22 +478,22 @@ namespace SlideKeeper.Agent
 
         private void OnRecentWatcherError(object sender, ErrorEventArgs e)
         {
-            try
+            lock (_sync)
             {
-                Exception err = e != null ? e.GetException() : null;
-                AgentLog.Error("Recent FileSystemWatcher 异常，尝试刷新重建", err);
-                lock (_sync)
+                if (_disposed || !ReferenceEquals(sender, _recentWatcher) || _recentReconnect != null) return;
+                // 启用监听本身也可能同步触发 Error，延迟重连避免递归重建导致栈溢出。
+                AgentLog.Error("Recent 目录监听异常，10 秒后重试", e?.GetException());
+                _recentReconnect = new Timer(_ =>
                 {
-                    DisableRecentWatcherLocked();
-                    if (!_disposed && _removableDrives.Count > 0)
+                    lock (_sync)
                     {
-                        EnsureRecentWatcherEnabledLocked();
+                        _recentReconnect?.Dispose();
+                        _recentReconnect = null;
+                        if (_disposed || !ReferenceEquals(sender, _recentWatcher)) return;
+                        DisableRecentWatcherLocked();
+                        if (_removableDrives.Count > 0) EnsureRecentWatcherEnabledLocked();
                     }
-                }
-            }
-            catch (Exception ex)
-            {
-                AgentLog.Error("处理 Recent Watcher.Error 异常", ex);
+                }, null, 10000, Timeout.Infinite);
             }
         }
 
@@ -621,6 +622,8 @@ namespace SlideKeeper.Agent
                 }
 
                 _disposed = true;
+                _recentReconnect?.Dispose();
+                _recentReconnect = null;
                 DisableRecentWatcherLocked();
                 _lockedRetries.Clear();
                 _removableDrives.Clear();

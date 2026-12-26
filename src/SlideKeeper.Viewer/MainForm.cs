@@ -42,6 +42,7 @@ namespace SlideKeeper.Viewer
         private readonly DriveSweepConfirmationRunner _driveSweepConfirmRunner;
         private readonly System.Windows.Forms.Timer _bannerTimer;
         private readonly System.Windows.Forms.Timer _searchDebounceTimer;
+        private readonly System.Windows.Forms.Timer _collectionStatusTimer;
 
         private readonly Action _relayoutOnDpiChanged;
 
@@ -54,7 +55,9 @@ namespace SlideKeeper.Viewer
         private List<SlideItem> _currentFilteredSlides = new List<SlideItem>();
         private readonly HashSet<string> _selectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private string _activeSlidePath = string.Empty;
+#if !SLIDEKEEPER_NOAI
         private bool _outsideFilterAttached;
+#endif
 
         private string _selectedSubject = SlideQueryHelper.AllSubjectsLabel;
         private bool _todayNewSelected;
@@ -183,11 +186,13 @@ namespace SlideKeeper.Viewer
                 Visible = false
             };
             _aiSelectionBar.AiAnswerRequested += OnAiSelectionBarAnswerClicked;
+            _aiSelectionBar.PickPageRequested += OnPickPageRequested;
             #endif
 
             _bottomActionBar = new BottomActionBarPanel();
             _bottomActionBar.SearchTextChanged += OnSearchBoxTextChanged;
             _bottomActionBar.TodayNewClicked += OnTodayNewSelected;
+            _bottomActionBar.CollectionRecordsClicked += OnCollectionRecordsClicked;
 
             #if !SLIDEKEEPER_NOAI
             _aiAnswerPanel = new AiAnswerPanel(ResolveAiConfigDir);
@@ -226,6 +231,9 @@ namespace SlideKeeper.Viewer
             };
             _searchDebounceTimer.Tick += OnSearchDebounceTimerTick;
 
+            _collectionStatusTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+            _collectionStatusTimer.Tick += OnCollectionStatusTimerTick;
+
             Controls.Add(_mainWorkspacePanel);
             Controls.Add(_sidebarPanel);
             #if !SLIDEKEEPER_NOAI
@@ -253,6 +261,8 @@ namespace SlideKeeper.Viewer
         public Action RefreshRequested { get; set; }
 
         public Action DriveSweepConfirmedCallback { get; set; }
+
+        public Action<List<string>> AutoArchiveFoldersChangedCallback { get; set; }
 
         public event Action<string> ThemeSwitchRequested;
 
@@ -489,9 +499,55 @@ namespace SlideKeeper.Viewer
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
+            UpdateCollectionStatusTimer();
 #if !SLIDEKEEPER_NOAI
             PositionAiAnswerPanel();
 #endif
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            UpdateCollectionStatusTimer();
+            if (Disposing || IsDisposed) return;
+            _virtualListPanel?.SetRenderingSuspended(!Visible);
+#if !SLIDEKEEPER_NOAI
+            _aiAnswerPanel?.SetPrewarmSuspended(!Visible);
+#endif
+        }
+
+        private void UpdateCollectionStatusTimer()
+        {
+            if (_collectionStatusTimer == null || IsDisposed || Disposing)
+            {
+                return;
+            }
+
+            if (Visible && WindowState != FormWindowState.Minimized)
+            {
+                if (!_collectionStatusTimer.Enabled)
+                {
+                    OnCollectionStatusTimerTick(this, EventArgs.Empty);
+                    _collectionStatusTimer.Start();
+                }
+            }
+            else
+            {
+                _collectionStatusTimer.Stop();
+            }
+        }
+
+        private void OnCollectionStatusTimerTick(object sender, EventArgs e)
+        {
+            _bottomActionBar.SetCollectionStatus(CollectionRecordsDialog.FormatStatus(CollectionStatus.Snapshot()));
+        }
+
+        private void OnCollectionRecordsClicked(object sender, EventArgs e)
+        {
+            using (var dialog = new CollectionRecordsDialog())
+            {
+                SettingsDialog.ShowModalWithBackdrop(this, dialog);
+            }
         }
 
         private void HandleDpiChangedRelayout()
@@ -517,6 +573,14 @@ namespace SlideKeeper.Viewer
             PositionAiAnswerPanel();
 #endif
         }
+
+#if !SLIDEKEEPER_NOAI
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (_aiAnswerPanel != null && _aiAnswerPanel.TryPageResult(keyData)) return true;
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+#endif
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
@@ -591,6 +655,10 @@ namespace SlideKeeper.Viewer
                 _searchDebounceTimer.Tick -= OnSearchDebounceTimerTick;
                 _searchDebounceTimer.Dispose();
 
+                _collectionStatusTimer.Stop();
+                _collectionStatusTimer.Tick -= OnCollectionStatusTimerTick;
+                _collectionStatusTimer.Dispose();
+
                 _sidebarPanel.SubjectSelected -= OnSubjectSelected;
                 _sidebarPanel.TodayNewSelected -= OnTodayNewSelected;
                 _sidebarPanel.SettingsClicked -= OnSettingsButtonClicked;
@@ -604,10 +672,12 @@ namespace SlideKeeper.Viewer
                 _batchActionBar.CancelMultiSelectClicked -= OnCancelMultiSelectClicked;
                 #if !SLIDEKEEPER_NOAI
                 _aiSelectionBar.AiAnswerRequested -= OnAiSelectionBarAnswerClicked;
+                _aiSelectionBar.PickPageRequested -= OnPickPageRequested;
                 _aiSelectionBar.Dispose();
                 #endif
                 _bottomActionBar.SearchTextChanged -= OnSearchBoxTextChanged;
                 _bottomActionBar.TodayNewClicked -= OnTodayNewSelected;
+                _bottomActionBar.CollectionRecordsClicked -= OnCollectionRecordsClicked;
                 #if !SLIDEKEEPER_NOAI
                 _aiAnswerPanel.PanelCollapsed -= OnAiPanelCollapsed;
                 _aiAnswerPanel.PanelStateChanged -= OnAiPanelStateChanged;
@@ -1056,7 +1126,20 @@ namespace SlideKeeper.Viewer
                 Func<AiCustomSettings> getAiSettings = () => AiCustomSettingsStore.Load(ResolveAiConfigDir());
                 Action<AiCustomSettings> saveAiSettings =
                     next => AiCustomSettingsStore.Save(ResolveAiConfigDir(), next);
+                Func<AiCustomSettings, SettingSaveResult> saveAiSettingsWithResult = next =>
+                {
+                    string saveErr;
+                    bool ok = AiCustomSettingsStore.TrySave(ResolveAiConfigDir(), next, out saveErr);
+                    return new SettingSaveResult
+                    {
+                        Success = ok,
+                        Message = ok ? "AI 模型设置已保存" : saveErr
+                    };
+                };
 #endif
+                IList<string> autoArchiveFolders = _appConfig != null && _appConfig.AutoArchiveFolders != null
+                    ? (IList<string>)_appConfig.AutoArchiveFolders
+                    : new List<string>();
                 using (var dialog = new SettingsDialog(
                     ShortcutHelper.IsCurrentAutoStartShortcutPresent,
                     HandleAutoStartToggleFromSettings,
@@ -1066,12 +1149,19 @@ namespace SlideKeeper.Viewer
                     openLib,
                     HandleUndoLatestArchiveFromSettings,
                     currentSkin,
-                    HandleSkinThemePersistedFromSettings
+                    HandleSkinThemePersistedFromSettings,
+                    autoArchiveFolders,
+                    HandleAutoArchiveFoldersSavedFromSettings,
+                    null,
+                    ValidateAutoArchiveFolderFromSettings
 #if !SLIDEKEEPER_NOAI
                     ,
                     getAiSettings,
-                    saveAiSettings
+                    saveAiSettings,
+                    saveAiSettingsWithResult
 #endif
+                    ,
+                    ExportDiagnosticPackageFromMainForm
                     ))
                 {
                     SettingsDialog.ShowModalWithBackdrop(this, dialog);
@@ -1092,6 +1182,48 @@ namespace SlideKeeper.Viewer
             }
         }
 
+        private string ValidateAutoArchiveFolderFromSettings(string folderPath)
+        {
+            List<string> excluded = AutoArchiveExclusionHelper.BuildAutoArchiveExcludedSubtrees(
+                _effectiveLibraryRoot,
+                AppDomain.CurrentDomain.BaseDirectory,
+                null,
+                _appConfig != null ? _appConfig.WatchPaths : null);
+            string reason;
+            return AutoArchiveExclusionHelper.IsExcludedAutoArchiveFolder(folderPath, excluded, out reason)
+                ? reason
+                : null;
+        }
+
+        private SettingSaveResult HandleAutoArchiveFoldersSavedFromSettings(IList<string> folders)
+        {
+            try
+            {
+                List<string> normalized = AppConfig.NormalizeAutoArchiveFolders(folders);
+                if (_appConfig == null)
+                {
+                    _appConfig = new AppConfig();
+                }
+
+                _appConfig.AutoArchiveFolders = normalized;
+                ViewerConfigLoader.TrySaveConfigIfDirectoryExists(_effectiveLibraryRoot, _appConfig);
+                AutoArchiveFoldersChangedCallback?.Invoke(new List<string>(normalized));
+                return new SettingSaveResult
+                {
+                    Success = true,
+                    Message = string.Empty
+                };
+            }
+            catch (Exception ex)
+            {
+                return new SettingSaveResult
+                {
+                    Success = false,
+                    Message = "保存投递目录失败：" + ex.Message
+                };
+            }
+        }
+
         private void HandleSkinThemePersistedFromSettings(string nextSkinTheme)
         {
             string normalized = AppConfig.NormalizeSkinTheme(nextSkinTheme);
@@ -1100,6 +1232,71 @@ namespace SlideKeeper.Viewer
                 _appConfig.SkinTheme = normalized;
                 ViewerConfigLoader.TrySaveConfigIfDirectoryExists(_effectiveLibraryRoot, _appConfig);
             }
+        }
+
+        internal SettingSaveResult ExportDiagnosticPackageForTest(string zipPath)
+        {
+            return ExportDiagnosticPackageFromMainForm(zipPath);
+        }
+
+        private SettingSaveResult ExportDiagnosticPackageFromMainForm(string zipPath)
+        {
+            var request = new DiagnosticPackageRequest
+            {
+                LibraryRoot = _effectiveLibraryRoot,
+                AppVersion = typeof(MainForm).Assembly.GetName().Version.ToString(),
+                SkinTheme = _appConfig != null
+                    ? AppConfig.NormalizeSkinTheme(_appConfig.SkinTheme)
+                    : ThemeManager.Current.Name,
+                ViewerFontScale = _appConfig != null
+                    ? AppConfig.NormalizeViewerFontScale(_appConfig.ViewerFontScale)
+                    : FontManager.CurrentUiScaleName,
+                SubjectCount = _rulesConfig != null && _rulesConfig.Subjects != null
+                    ? _rulesConfig.Subjects.Count
+                    : (int?)null,
+                TotalSlideCount = _allSlides != null ? _allSlides.Count : (int?)null,
+                AiProviderType = ResolveAiProviderTypeForDiagnostic()
+            };
+
+            DiagnosticExportResult result = DiagnosticPackageExporter.Export(zipPath, request);
+            return new SettingSaveResult
+            {
+                Success = result != null && result.Success,
+                Message = result != null ? result.Message : "导出排障包失败"
+            };
+        }
+
+        private string ResolveAiProviderTypeForDiagnostic()
+        {
+#if SLIDEKEEPER_NOAI
+            return "无 AI (NoAI)";
+#else
+            AiCustomSettings settings = null;
+            try
+            {
+                settings = AiCustomSettingsStore.Load(ResolveAiConfigDir());
+            }
+            catch
+            {
+                settings = null;
+            }
+
+            string presetId = settings != null && !string.IsNullOrWhiteSpace(settings.PresetId)
+                ? settings.PresetId.Trim().ToLowerInvariant()
+                : AiProviderPresets.DeepSeekId;
+            bool configured = settings != null && settings.IsConfigured;
+
+#if SLIDEKEEPER_BYOK
+            return string.Format(System.Globalization.CultureInfo.InvariantCulture, "BYOK 直连 ({0}, 已配置={1})", presetId, configured);
+#else
+            if (settings != null && settings.UseCustom)
+            {
+                return string.Format(System.Globalization.CultureInfo.InvariantCulture, "自定义直连 ({0}, 已配置={1})", presetId, configured);
+            }
+
+            return "内置中转 (Relay)";
+#endif
+#endif
         }
 
         private UndoArchiveResult HandleUndoLatestArchiveFromSettings()
@@ -1137,12 +1334,14 @@ namespace SlideKeeper.Viewer
                     DialogResult dr = SettingsDialog.ShowModalWithBackdrop(this, previewDialog);
                     if (dr == DialogResult.OK)
                     {
-                        StartDriveSweepConfirmationAsync(DateTime.Now);
+                        // 绑定用户实际看到的这一批：确认只处理 doc 内的文件，
+                        // 期间扫描写入的新批次保留待下次确认。
+                        StartDriveSweepConfirmationAsync(DateTime.Now, doc);
                     }
                     else
                     {
-                        DriveSweepPreviewManager.DismissPreview(_effectiveLibraryRoot);
-                        _driveSweepBanner.SetPreviewCount(0);
+                        DriveSweepPreviewManager.DismissPreview(_effectiveLibraryRoot, doc);
+                        RefreshDriveSweepPreviewBanner();
                     }
                 }
             }
@@ -1152,18 +1351,20 @@ namespace SlideKeeper.Viewer
             }
         }
 
-        internal bool StartDriveSweepConfirmationAsync(DateTime now)
+        internal bool StartDriveSweepConfirmationAsync(DateTime now, DriveSweepPreviewDocument confirmedDoc = null)
         {
             string rootSnapshot = _effectiveLibraryRoot;
             AppConfig configSnapshot = _appConfig;
             RulesConfig rulesSnapshot = _rulesConfig;
+            DriveSweepPreviewDocument docSnapshot = confirmedDoc;
 
             bool started = _driveSweepConfirmRunner.StartAsync(
                 () => DriveSweepPreviewManager.ExecuteConfirmedPreview(
                     rootSnapshot,
                     configSnapshot,
                     rulesSnapshot,
-                    now),
+                    now,
+                    docSnapshot),
                 busy =>
                 {
                     if (IsDisposed)
@@ -1230,7 +1431,8 @@ namespace SlideKeeper.Viewer
                 _libraryWatcher.MarkSelfPaths(result.MovedDestPaths.ToArray());
             }
 
-            _driveSweepBanner.SetPreviewCount(0);
+            // 确认期间可能已有新批次待确认：按磁盘现状刷新横幅计数，不无条件清零。
+            RefreshDriveSweepPreviewBanner();
             try
             {
                 DriveSweepConfirmedCallback?.Invoke();
@@ -1444,6 +1646,11 @@ namespace SlideKeeper.Viewer
             }
         }
 
+        private void OnPickPageRequested(object sender, EventArgs e)
+        {
+            OpenAiPanelForSlide(ResolveActiveSlideItem(true), true);
+        }
+
         private string ResolveAiConfigDir()
         {
             string root = !string.IsNullOrWhiteSpace(_effectiveLibraryRoot)
@@ -1454,7 +1661,7 @@ namespace SlideKeeper.Viewer
             return ViewerConfigLoader.ResolveConfigDir(root);
         }
 
-        private void OpenAiPanelForSlide(SlideItem item)
+        private void OpenAiPanelForSlide(SlideItem item, bool pickPage = false)
         {
             if (item == null || string.IsNullOrWhiteSpace(item.FullPath))
             {
@@ -1462,7 +1669,7 @@ namespace SlideKeeper.Viewer
             }
 
             PositionAiAnswerPanel();
-            _aiAnswerPanel.OpenForSlide(item);
+            _aiAnswerPanel.OpenForSlide(item, pickPage);
             SyncAiMessageFilter();
         }
 
@@ -1494,8 +1701,7 @@ namespace SlideKeeper.Viewer
                 return;
             }
 
-            AiLayoutRect bounds = AiPanelLayoutHelper.ComputePanelBounds(ClientSize.Width, ClientSize.Height);
-            _aiAnswerPanel.SetBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height);
+            _aiAnswerPanel.FitToHost(ClientSize);
         }
 
         private void SyncAiMessageFilter()

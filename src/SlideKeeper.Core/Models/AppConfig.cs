@@ -47,6 +47,8 @@ namespace SlideKeeper.Core.Models
         private bool _hasDriveSweepConfirmedField;
         private string _skinTheme;
         private bool _hasSkinThemeField;
+        private List<string> _autoArchiveFolders;
+        private bool _hasAutoArchiveFoldersField;
 
         [DataMember(Order = 1)]
         public string LibraryRoot { get; set; }
@@ -178,6 +180,48 @@ namespace SlideKeeper.Core.Models
             get { return _hasSkinThemeField; }
         }
 
+        [DataMember(Order = 18)]
+        public List<string> AutoArchiveFolders
+        {
+            get { return _autoArchiveFolders; }
+            set
+            {
+                _autoArchiveFolders = NormalizeAutoArchiveFolders(value);
+                _hasAutoArchiveFoldersField = value != null;
+            }
+        }
+
+        internal bool HasAutoArchiveFoldersField
+        {
+            get { return _hasAutoArchiveFoldersField; }
+        }
+
+        public static List<string> NormalizeAutoArchiveFolders(IEnumerable<string> folders)
+        {
+            var result = new List<string>();
+            if (folders == null)
+            {
+                return result;
+            }
+
+            var seen = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+            foreach (string raw in folders)
+            {
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    continue;
+                }
+
+                string trimmed = raw.Trim();
+                if (seen.Add(trimmed))
+                {
+                    result.Add(trimmed);
+                }
+            }
+
+            return result;
+        }
+
         public static string NormalizeSkinTheme(string value)
         {
             if (!string.IsNullOrWhiteSpace(value)
@@ -214,6 +258,7 @@ namespace SlideKeeper.Core.Models
             _hasDesktopSweepNotifiedField = true;
             _hasDriveSweepConfirmedField = true;
             _hasSkinThemeField = true;
+            _hasAutoArchiveFoldersField = true;
         }
 
         [OnDeserializing]
@@ -262,6 +307,7 @@ namespace SlideKeeper.Core.Models
 
             _viewerFontScale = NormalizeViewerFontScale(_viewerFontScale);
             _skinTheme = NormalizeSkinTheme(_skinTheme);
+            _autoArchiveFolders = NormalizeAutoArchiveFolders(_autoArchiveFolders);
         }
 
         private void ApplyDefaults()
@@ -290,6 +336,8 @@ namespace SlideKeeper.Core.Models
             _hasDriveSweepConfirmedField = false;
             _skinTheme = DefaultSkinTheme;
             _hasSkinThemeField = false;
+            _autoArchiveFolders = new List<string>();
+            _hasAutoArchiveFoldersField = false;
         }
     }
 }

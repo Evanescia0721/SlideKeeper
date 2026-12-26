@@ -51,6 +51,10 @@ namespace SlideKeeper.Core.Tests
             RunGroup("24. V2 阶段2 AI 缓存、每日计数与设备 ID", AiFoundationTests.RunAll);
             RunGroup("25. v2.1.1 修复1 判重全量内容确认（首尾同中间不同不判重）", Test25_V211Fix1FullContentDedupe);
             RunGroup("26. v2.1.1 修复3+4 撤销跳死记录、UpdateDestPath 同步与规则备份失败中止升级", Test26_V211Fix34UndoSkipDeadAndRulesBackupAbort);
+            RunGroup("27. v2.1.6 单2 DriveSweepConfirmed 迁移清零、确认只动当批与 AutoArchiveFolders 配置迁移", Test27_V216Task2DriveSweepMigrationAndAutoArchiveConfig);
+            RunGroup("28. v2.1.6 单3 判重回收区、可撤销恢复（含占用重命名）、归档前复查、失败安全保留与 30 天过期清理", DedupeRecycleTests.RunAll);
+            RunGroup("29. v2.1.6 单4 白名单排障 ZIP：条目白名单、凭据/缓存/缩略图排除、日志脱敏与尾部上限", DiagnosticPackageTests.RunAll);
+            RunGroup("30. v2.1.6 验收修复 预览批次绑定：展示 A 后写 B，确认永不搬 B 且 B 预览保留", DriveSweepBatchBindingTests.RunAll);
 
             Console.WriteLine();
             Console.WriteLine(string.Format(
@@ -2159,9 +2163,9 @@ namespace SlideKeeper.Core.Tests
                 TestAssert.False(legacyLoaded.Config.DriveSweepConfirmed, "旧 config.json 缺 DriveSweepConfirmed 字段自动补为 false");
 
                 legacyLoaded.Config.DriveSweepConfirmed = true;
-                TestAssert.True(ConfigManager.SaveAppConfig(legacyCfgDir, legacyLoaded.Config), "SaveAppConfig 持久化 DriveSweepConfirmed=true");
+                TestAssert.True(ConfigManager.SaveAppConfig(legacyCfgDir, legacyLoaded.Config), "SaveAppConfig 写入旧版 DriveSweepConfirmed=true");
                 ConfigLoadResult reloaded = ConfigManager.LoadOrCreateDefaults(legacyCfgDir);
-                TestAssert.True(reloaded.Config.DriveSweepConfirmed, "重新读取 config.json 保持 DriveSweepConfirmed=true");
+                TestAssert.False(reloaded.Config.DriveSweepConfirmed, "重新读取含 DriveSweepConfirmed=true 的旧配置自动迁移清为 false");
 
                 // 2. SlideContentExtractor + ClassifierEngine.ClassifyWithContentFallback 正文兜底与优先级锁定
                 var rules = ConfigManager.CreateDefaultRulesConfig();
@@ -2337,7 +2341,7 @@ namespace SlideKeeper.Core.Tests
                 TestAssert.Equal(1, confirmRes.SkippedChangedCount, "大小变更课件计入跳过并记日志");
                 TestAssert.False(File.Exists(validFile), "合法课件已安全移入库内");
                 TestAssert.True(File.Exists(changedFile), "大小已变更文件保留原地不被搬移");
-                TestAssert.True(pvCfg.DriveSweepConfirmed, "确认执行后 DriveSweepConfirmed=true");
+                TestAssert.False(pvCfg.DriveSweepConfirmed, "确认执行后不写 DriveSweepConfirmed=true（保持 false）");
                 TestAssert.Null(DriveSweepPreviewManager.TryLoadPreview(pvLib), "确认后清空 drive-sweep-preview.json");
                 TestAssert.True(OperationLogManager.TryPeekLatest(pvLib) != null, "确认搬运写入 operation-log.json");
             }
@@ -3371,6 +3375,181 @@ namespace SlideKeeper.Core.Tests
                         }
                     }
                 }
+            }
+        }
+
+        private static void Test27_V216Task2DriveSweepMigrationAndAutoArchiveConfig()
+        {
+            string tempDir = CreateTempSubDir("v216_task2_core");
+            try
+            {
+                // 1. AppConfig 模型校验：无 Dictionary、AutoArchiveFolders 默认空列表、DataMember Order 18
+                var defCfg = new AppConfig();
+                TestAssert.True(defCfg.AutoArchiveFolders != null && defCfg.AutoArchiveFolders.Count == 0, "新建 AppConfig 默认 AutoArchiveFolders 为空列表");
+
+                PropertyInfo[] props = typeof(AppConfig).GetProperties(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                for (int i = 0; i < props.Length; i++)
+                {
+                    Type pType = props[i].PropertyType;
+                    bool isDict = pType.IsGenericType && pType.GetGenericTypeDefinition() == typeof(Dictionary<,>);
+                    TestAssert.False(isDict, "AppConfig 属性禁 Dictionary: " + props[i].Name);
+                }
+
+                PropertyInfo autoProp = typeof(AppConfig).GetProperty("AutoArchiveFolders");
+                TestAssert.True(autoProp != null && autoProp.PropertyType == typeof(List<string>), "AppConfig.AutoArchiveFolders 类型为 List<string>");
+                var dmAttr = autoProp.GetCustomAttribute(typeof(System.Runtime.Serialization.DataMemberAttribute)) as System.Runtime.Serialization.DataMemberAttribute;
+                TestAssert.True(dmAttr != null && dmAttr.Order == 18, "AppConfig.AutoArchiveFolders 标注 DataMember(Order = 18)");
+
+                // 2. 旧配置含 DriveSweepConfirmed=true 且缺 AutoArchiveFolders 字段：加载后清零持久化 + 补空列表且不丢其他字段
+                string legacyCfgDir = Path.Combine(tempDir, "LegacyCfg");
+                Directory.CreateDirectory(legacyCfgDir);
+                string legacyJson =
+                    "{" +
+                    "\"LibraryRoot\":\"E:\\\\CustomLib\"," +
+                    "\"QqWatchPaths\":[\"auto\",\"D:\\\\TeacherRecv\"]," +
+                    "\"DesktopDelayHours\":12," +
+                    "\"DesktopDailySweepTime\":\"18:15\"," +
+                    "\"MaxFileSizeMB\":88," +
+                    "\"DebounceSeconds\":9," +
+                    "\"FirstRunCompleted\":true," +
+                    "\"AutoStartEnabled\":false," +
+                    "\"EnableDriveSweep\":true," +
+                    "\"ViewerFontScale\":\"Large\"," +
+                    "\"LibraryDateRepairDone\":true," +
+                    "\"DesktopSweepNotified\":true," +
+                    "\"DriveSweepConfirmed\":true," +
+                    "\"SkinTheme\":\"WarmPaper\"" +
+                    "}";
+                string legacyConfigPath = Path.Combine(legacyCfgDir, "config.json");
+                WriteUtf8Text(legacyConfigPath, legacyJson);
+
+                ConfigLoadResult migrated = ConfigManager.LoadOrCreateDefaults(legacyCfgDir);
+                TestAssert.False(migrated.Config.DriveSweepConfirmed, "旧配置 DriveSweepConfirmed=true 加载后被清为 false");
+                TestAssert.True(migrated.Config.AutoArchiveFolders != null && migrated.Config.AutoArchiveFolders.Count == 0, "旧配置缺 AutoArchiveFolders 加载为空列表");
+                TestAssert.Equal("E:\\CustomLib", migrated.Config.LibraryRoot, "迁移不丢 LibraryRoot");
+                TestAssert.Equal(12, migrated.Config.DesktopDelayHours, "迁移不丢 DesktopDelayHours");
+                TestAssert.Equal("18:15", migrated.Config.DesktopDailySweepTime, "迁移不丢 DesktopDailySweepTime");
+                TestAssert.Equal(88, migrated.Config.MaxFileSizeMB, "迁移不丢 MaxFileSizeMB");
+                TestAssert.Equal(9, migrated.Config.DebounceSeconds, "迁移不丢 DebounceSeconds");
+                TestAssert.True(migrated.Config.FirstRunCompleted, "迁移不丢 FirstRunCompleted");
+                TestAssert.False(migrated.Config.AutoStartEnabled, "迁移不丢 AutoStartEnabled");
+                TestAssert.True(migrated.Config.EnableDriveSweep, "迁移不丢 EnableDriveSweep");
+                TestAssert.Equal(AppConfig.FontScaleLarge, migrated.Config.ViewerFontScale, "迁移不丢 ViewerFontScale=Large");
+                TestAssert.True(migrated.Config.LibraryDateRepairDone, "迁移不丢 LibraryDateRepairDone");
+                TestAssert.True(migrated.Config.DesktopSweepNotified, "迁移不丢 DesktopSweepNotified");
+                TestAssert.Equal(AppConfig.SkinThemeWarmPaper, migrated.Config.SkinTheme, "迁移不丢 SkinTheme=WarmPaper");
+                TestAssert.True(migrated.Config.WatchPaths.Count >= 2, "迁移不丢 WatchPaths 合成结果");
+
+                string persistedAfterMigration = ReadUtf8Text(legacyConfigPath);
+                TestAssert.True(persistedAfterMigration.Contains("\"DriveSweepConfirmed\": false") || persistedAfterMigration.Contains("\"DriveSweepConfirmed\":false"), "迁移后磁盘 config.json 已持久化 DriveSweepConfirmed=false");
+                TestAssert.True(persistedAfterMigration.Contains("\"AutoArchiveFolders\""), "迁移后磁盘 config.json 已写入 AutoArchiveFolders 字段");
+
+                // 3. AutoArchiveFolders 往返保存不丢其他字段，且大小写去重
+                migrated.Config.AutoArchiveFolders = new List<string>
+                {
+                    "  D:\\投递课件  ",
+                    "",
+                    "d:\\投递课件",
+                    "E:\\公开课材料"
+                };
+                TestAssert.True(ConfigManager.SaveAppConfig(legacyCfgDir, migrated.Config), "SaveAppConfig 保存 AutoArchiveFolders 成功");
+                ConfigLoadResult reloadedWithFolders = ConfigManager.LoadOrCreateDefaults(legacyCfgDir);
+                TestAssert.Equal(2, reloadedWithFolders.Config.AutoArchiveFolders.Count, "AutoArchiveFolders 去重去空后往返保留 2 项");
+                TestAssert.Equal("D:\\投递课件", reloadedWithFolders.Config.AutoArchiveFolders[0], "AutoArchiveFolders 第 1 项保留");
+                TestAssert.Equal("E:\\公开课材料", reloadedWithFolders.Config.AutoArchiveFolders[1], "AutoArchiveFolders 第 2 项保留");
+                TestAssert.Equal(88, reloadedWithFolders.Config.MaxFileSizeMB, "往返保存后 MaxFileSizeMB 仍保留");
+                TestAssert.Equal(AppConfig.SkinThemeWarmPaper, reloadedWithFolders.Config.SkinTheme, "往返保存后 SkinTheme 仍保留");
+                TestAssert.False(reloadedWithFolders.Config.DriveSweepConfirmed, "往返保存后 DriveSweepConfirmed 保持 false");
+
+                // 4. ExecuteConfirmedPreview 只搬当批清单，预览后新增文件不动，空清单中性文案且不置 true
+                string pvLib = Path.Combine(tempDir, "BatchLib");
+                string pvCfgDir = Path.Combine(pvLib, "_Config");
+                string pvSrc = Path.Combine(tempDir, "BatchSrc");
+                Directory.CreateDirectory(pvCfgDir);
+                Directory.CreateDirectory(pvSrc);
+
+                ConfigLoadResult pvLoaded = ConfigManager.LoadOrCreateDefaults(pvCfgDir);
+                pvLoaded.Config.LibraryRoot = pvLib;
+                ConfigManager.SaveAppConfig(pvCfgDir, pvLoaded.Config);
+
+                string inBatchFile = Path.Combine(pvSrc, "高一数学集合.pptx");
+                File.WriteAllBytes(inBatchFile, new byte[1024]);
+                DateTime now = new DateTime(2026, 12, 12, 9, 0, 0);
+
+                TestAssert.True(
+                    DriveSweepPreviewManager.SavePreview(
+                        pvLib,
+                        new List<DriveSweepPreviewEntry>
+                        {
+                            new DriveSweepPreviewEntry { SourcePath = inBatchFile, Subject = "数学", SizeBytes = 1024 }
+                        },
+                        now),
+                    "保存预览清单成功");
+
+                // 预览生成之后新增的同类有效课件
+                string afterPreviewFile = Path.Combine(pvSrc, "高一物理牛顿定律.pptx");
+                File.WriteAllBytes(afterPreviewFile, new byte[2048]);
+
+                DriveSweepConfirmResult batchResult = DriveSweepPreviewManager.ExecuteConfirmedPreview(
+                    pvLib,
+                    pvLoaded.Config,
+                    pvLoaded.Rules,
+                    now);
+                TestAssert.True(batchResult.Completed, "确认搬运完成");
+                TestAssert.Equal(1, batchResult.MovedCount, "仅搬运预览清单内 1 份文件");
+                TestAssert.False(File.Exists(inBatchFile), "预览清单内文件已安全移入库");
+                TestAssert.True(File.Exists(afterPreviewFile), "预览后新增的同类文件未被带走，保留原地");
+                TestAssert.False(pvLoaded.Config.DriveSweepConfirmed, "确认后内存配置 DriveSweepConfirmed 保持 false");
+                TestAssert.False(ConfigManager.LoadOrCreateDefaults(pvCfgDir).Config.DriveSweepConfirmed, "确认后磁盘配置 DriveSweepConfirmed 保持 false");
+
+                DriveSweepConfirmResult emptyResult = DriveSweepPreviewManager.ExecuteConfirmedPreview(
+                    pvLib,
+                    pvLoaded.Config,
+                    pvLoaded.Rules,
+                    now);
+                TestAssert.True(emptyResult.Completed, "空清单确认正常完成");
+                TestAssert.False(emptyResult.SummaryMessage.Contains("自动扫描"), "空清单提示不再包含已开启后续全盘自动扫描");
+                TestAssert.False(pvLoaded.Config.DriveSweepConfirmed, "空清单确认后 DriveSweepConfirmed 仍为 false");
+
+                // 5. AutoArchiveExclusionHelper 护栏矩阵校验
+                string exLib = Path.Combine(tempDir, "ExcludedLib");
+                string exApp = Path.Combine(tempDir, "AppDir");
+                string exDocs = Path.Combine(tempDir, "Docs");
+                string exWx3 = Path.Combine(exDocs, "WeChat Files");
+                string exWx4 = Path.Combine(exDocs, "xwechat_files");
+                string exQq = Path.Combine(exDocs, "Tencent Files");
+                string exCustomChat = Path.Combine(tempDir, "CustomChat");
+                string exNormalDrop = Path.Combine(tempDir, "NormalDrop");
+                Directory.CreateDirectory(exLib);
+                Directory.CreateDirectory(exApp);
+                Directory.CreateDirectory(exWx3);
+                Directory.CreateDirectory(exWx4);
+                Directory.CreateDirectory(exQq);
+                Directory.CreateDirectory(exCustomChat);
+                Directory.CreateDirectory(exNormalDrop);
+
+                List<string> excludedList = AutoArchiveExclusionHelper.BuildAutoArchiveExcludedSubtrees(
+                    exLib,
+                    exApp,
+                    exDocs,
+                    new List<WatchPathEntry> { new WatchPathEntry { Path = exCustomChat, IncludeSubdirectories = true } });
+
+                string reason;
+                TestAssert.True(AutoArchiveExclusionHelper.IsExcludedAutoArchiveFolder(exLib, excludedList, out reason), "课件库根自身被排除");
+                TestAssert.True(AutoArchiveExclusionHelper.IsExcludedAutoArchiveFolder(Path.Combine(exLib, "数学"), excludedList, out reason), "课件库子目录被排除");
+                TestAssert.True(AutoArchiveExclusionHelper.IsExcludedAutoArchiveFolder(exApp, excludedList, out reason), "程序目录被排除");
+                TestAssert.True(AutoArchiveExclusionHelper.IsExcludedAutoArchiveFolder(exWx3, excludedList, out reason), "WeChat Files 根被排除");
+                TestAssert.True(AutoArchiveExclusionHelper.IsExcludedAutoArchiveFolder(Path.Combine(exWx4, "acc1", "msg", "file"), excludedList, out reason), "xwechat_files 子目录被排除");
+                TestAssert.True(AutoArchiveExclusionHelper.IsExcludedAutoArchiveFolder(Path.Combine(exQq, "10001", "FileRecv"), excludedList, out reason), "Tencent Files 子目录被排除");
+                TestAssert.True(AutoArchiveExclusionHelper.IsExcludedAutoArchiveFolder(exCustomChat, excludedList, out reason), "自定义 WatchPath 目录被排除");
+                TestAssert.True(AutoArchiveExclusionHelper.IsExcludedAutoArchiveFolder(@"D:\WeChat Files\user1\Drop", excludedList, out reason), "黑名单目录段 WeChat Files 子路径被排除");
+                TestAssert.True(AutoArchiveExclusionHelper.IsExcludedAutoArchiveFolder(@"D:\Program Files\MyDrop", excludedList, out reason), "黑名单目录段 Program Files 子路径被排除");
+                TestAssert.True(AutoArchiveExclusionHelper.IsExcludedAutoArchiveFolder(Path.Combine(tempDir, ".hiddenDrop"), excludedList, out reason), "点开头隐藏目录名被排除");
+                TestAssert.False(AutoArchiveExclusionHelper.IsExcludedAutoArchiveFolder(exNormalDrop, excludedList, out reason), "普通投递目录允许通过排除检查");
+            }
+            finally
+            {
+                TryDeleteDirectory(tempDir);
             }
         }
 

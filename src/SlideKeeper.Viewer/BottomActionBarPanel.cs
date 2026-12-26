@@ -113,11 +113,14 @@ namespace SlideKeeper.Viewer
     {
         private readonly SearchBoxControl _searchBox;
         private readonly TodayNewLinkControl _todayLink;
+        private readonly LinkLabel _collectionStatusLink;
+        private Font _collectionStatusFont;
 
         private BottomBarLayoutMetrics _lastMetrics;
 
         public event EventHandler SearchTextChanged;
         public event EventHandler TodayNewClicked;
+        public event EventHandler CollectionRecordsClicked;
 
         public BottomActionBarPanel()
         {
@@ -138,8 +141,27 @@ namespace SlideKeeper.Viewer
             _todayLink = new TodayNewLinkControl();
             _todayLink.LinkClicked += OnTodayLinkClicked;
 
+            _collectionStatusFont = FontManager.CreateFont(12F, UiFontWeight.Medium);
+            _collectionStatusLink = new LinkLabel
+            {
+                AutoSize = false,
+                AutoEllipsis = true,
+                UseMnemonic = false,
+                BackColor = ColorHelper.PageBackground,
+                Font = _collectionStatusFont,
+                LinkColor = ColorHelper.SecondaryText,
+                ActiveLinkColor = ColorHelper.AccentClay,
+                VisitedLinkColor = ColorHelper.SecondaryText,
+                LinkBehavior = LinkBehavior.HoverUnderline,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Text = "自动收集",
+                AccessibleDescription = "查看本次运行的收集记录"
+            };
+            _collectionStatusLink.LinkClicked += OnCollectionRecordsClicked;
+
             Controls.Add(_searchBox);
             Controls.Add(_todayLink);
+            Controls.Add(_collectionStatusLink);
 
             ApplyLayoutMetrics();
         }
@@ -168,10 +190,22 @@ namespace SlideKeeper.Viewer
             _searchBox.ClearSearch();
         }
 
+        public void SetCollectionStatus(string text)
+        {
+            if (!string.Equals(_collectionStatusLink.Text, text, StringComparison.Ordinal))
+            {
+                _collectionStatusLink.Text = text;
+            }
+        }
+
         public void RebuildFonts()
         {
             _searchBox.RebuildFonts();
             _todayLink.RebuildFonts();
+            Font oldStatusFont = _collectionStatusFont;
+            _collectionStatusFont = FontManager.CreateFont(12F, UiFontWeight.Medium);
+            _collectionStatusLink.Font = _collectionStatusFont;
+            oldStatusFont.Dispose();
             ApplyLayoutMetrics();
         }
 
@@ -182,13 +216,15 @@ namespace SlideKeeper.Viewer
 
             float scale = DpiHelper.GetScale(this);
             float uiScale = FontManager.UiScaleFactor;
+            int statusHeight = TextRenderer.MeasureText("自动收集", _collectionStatusFont).Height + DpiHelper.Scale(scale, 2);
+            int todayHeight = _todayLink.Height;
             BottomBarLayoutMetrics metrics = BottomBarLayoutHelper.ComputeLayoutMetrics(
                 ClientSize.Width,
                 scale,
                 uiScale,
                 _searchBox.Height,
                 _todayLink.Width,
-                _todayLink.Height);
+                todayHeight + statusHeight);
             _lastMetrics = metrics;
 
             if (Height != metrics.TotalHeight)
@@ -207,7 +243,12 @@ namespace SlideKeeper.Viewer
                     metrics.TodayLinkRect.X,
                     metrics.TodayLinkRect.Y,
                     metrics.TodayLinkRect.Width,
-                    metrics.TodayLinkRect.Height);
+                    todayHeight);
+                _collectionStatusLink.SetBounds(
+                    metrics.TodayLinkRect.X,
+                    metrics.TodayLinkRect.Y + todayHeight,
+                    metrics.TodayLinkRect.Width,
+                    statusHeight);
             }
 
             Invalidate();
@@ -240,6 +281,9 @@ namespace SlideKeeper.Viewer
                 _searchBox.Dispose();
                 _todayLink.LinkClicked -= OnTodayLinkClicked;
                 _todayLink.Dispose();
+                _collectionStatusLink.LinkClicked -= OnCollectionRecordsClicked;
+                _collectionStatusLink.Dispose();
+                _collectionStatusFont.Dispose();
             }
 
             base.Dispose(disposing);
@@ -261,6 +305,11 @@ namespace SlideKeeper.Viewer
             {
                 handler(this, EventArgs.Empty);
             }
+        }
+
+        private void OnCollectionRecordsClicked(object sender, LinkLabelLinkClickedEventArgs e)
+        {
+            CollectionRecordsClicked?.Invoke(this, EventArgs.Empty);
         }
 
         private sealed class TodayNewLinkControl : Control

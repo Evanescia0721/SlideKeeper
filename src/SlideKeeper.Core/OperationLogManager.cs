@@ -58,7 +58,7 @@ namespace SlideKeeper.Core
                 for (int i = doc.Entries.Count - 1; i >= 0; i--)
                 {
                     OperationLogEntry entry = doc.Entries[i];
-                    if (entry != null && !string.IsNullOrWhiteSpace(entry.SourcePath) && !string.IsNullOrWhiteSpace(entry.DestPath))
+                    if (IsValidPeekableEntry(entry))
                     {
                         return entry;
                     }
@@ -92,20 +92,138 @@ namespace SlideKeeper.Core
                 {
                     OperationId = Guid.NewGuid().ToString("N"),
                     Timestamp = LibraryIndexManager.FormatTimestamp(timestampUtc),
-                    Action = "Move",
+                    Action = OperationLogEntry.ActionMove,
                     SourcePath = sourcePath.Trim(),
                     DestPath = destPath.Trim(),
                     SizeBytes = sizeBytes < 0 ? 0 : sizeBytes,
                     Subject = subject ?? string.Empty
                 });
 
-                int excess = doc.Entries.Count - OperationLogDocument.MaxEntries;
-                if (excess > 0)
+                TrimOverflowEntriesLocked(doc);
+                return SaveDocumentLocked(trimmedRoot, doc);
+            }
+        }
+
+        public static bool AppendDedupeRecycleRecord(
+            string libraryRoot,
+            string sourcePath,
+            string recyclePath,
+            string duplicateLibraryPath,
+            DateTime timestampUtc,
+            long sizeBytes,
+            string subject = null)
+        {
+            if (string.IsNullOrWhiteSpace(libraryRoot) ||
+                string.IsNullOrWhiteSpace(sourcePath) ||
+                string.IsNullOrWhiteSpace(recyclePath))
+            {
+                return false;
+            }
+
+            string trimmedRoot = libraryRoot.Trim();
+            string trimmedRecycle = recyclePath.Trim();
+            lock (SyncRoot)
+            {
+                OperationLogDocument doc = LoadValidOrEmptyLocked(trimmedRoot);
+                doc.Version = OperationLogDocument.CurrentVersion;
+                doc.Entries.Add(new OperationLogEntry
                 {
-                    doc.Entries.RemoveRange(0, excess);
+                    OperationId = Guid.NewGuid().ToString("N"),
+                    Timestamp = LibraryIndexManager.FormatTimestamp(timestampUtc),
+                    Action = OperationLogEntry.ActionDedupeRecycle,
+                    SourcePath = sourcePath.Trim(),
+                    DestPath = trimmedRecycle,
+                    RecyclePath = trimmedRecycle,
+                    DuplicateLibraryPath = duplicateLibraryPath != null ? duplicateLibraryPath.Trim() : string.Empty,
+                    SizeBytes = sizeBytes < 0 ? 0 : sizeBytes,
+                    Subject = subject ?? string.Empty,
+                    IsExpired = false
+                });
+
+                TrimOverflowEntriesLocked(doc);
+                return SaveDocumentLocked(trimmedRoot, doc);
+            }
+        }
+
+        /// <summary>
+        /// 将已被过期清理或超过保留期且回收件已不在磁盘上的判重回收记录标记为已过期。
+        /// </summary>
+        public static int MarkExpiredDedupeRecycleRecords(
+            string libraryRoot,
+            ICollection<string> deletedRecyclePaths,
+            DateTime cutoffDateLocal,
+            DateTime now)
+        {
+            if (string.IsNullOrWhiteSpace(libraryRoot))
+            {
+                return 0;
+            }
+
+            string trimmedRoot = libraryRoot.Trim();
+            HashSet<string> deletedSet = null;
+            if (deletedRecyclePaths != null && deletedRecyclePaths.Count > 0)
+            {
+                deletedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string path in deletedRecyclePaths)
+                {
+                    string norm = NormalizePathForComparison(path);
+                    if (!string.IsNullOrEmpty(norm))
+                    {
+                        deletedSet.Add(norm);
+                    }
+                }
+            }
+
+            lock (SyncRoot)
+            {
+                if (!File.Exists(GetLogPath(trimmedRoot)))
+                {
+                    return 0;
                 }
 
-                return SaveDocumentLocked(trimmedRoot, doc);
+                OperationLogDocument doc = LoadValidOrEmptyLocked(trimmedRoot);
+                if (doc.Entries.Count == 0)
+                {
+                    return 0;
+                }
+
+                int marked = 0;
+                string expiredAtText = LibraryIndexManager.FormatTimestamp(now);
+                for (int i = 0; i < doc.Entries.Count; i++)
+                {
+                    OperationLogEntry entry = doc.Entries[i];
+                    if (entry == null ||
+                        !string.Equals(entry.Action, OperationLogEntry.ActionDedupeRecycle, StringComparison.OrdinalIgnoreCase) ||
+                        entry.IsExpired)
+                    {
+                        continue;
+                    }
+
+                    string recyclePath = ResolveRecyclePath(entry);
+                    string normRecycle = NormalizePathForComparison(recyclePath);
+                    bool matchedDeleted = deletedSet != null && !string.IsNullOrEmpty(normRecycle) && deletedSet.Contains(normRecycle);
+                    bool missingAndOlderThanCutoff = false;
+                    if (!matchedDeleted && !string.IsNullOrWhiteSpace(recyclePath) && !File.Exists(recyclePath))
+                    {
+                        missingAndOlderThanCutoff =
+                            IsRecyclePathDateExpired(recyclePath, cutoffDateLocal) ||
+                            IsEntryTimestampExpired(entry.Timestamp, cutoffDateLocal);
+                    }
+
+                    if (matchedDeleted || missingAndOlderThanCutoff)
+                    {
+                        entry.IsExpired = true;
+                        entry.ExpiredAt = expiredAtText;
+                        marked++;
+                    }
+                }
+
+                if (marked > 0)
+                {
+                    SaveDocumentLocked(trimmedRoot, doc);
+                }
+
+                return marked;
             }
         }
 
@@ -204,106 +322,59 @@ namespace SlideKeeper.Core
                 for (int i = doc.Entries.Count - 1; i >= 0; i--)
                 {
                     OperationLogEntry candidate = doc.Entries[i];
-                    if (candidate == null ||
-                        !string.Equals(candidate.Action, "Move", StringComparison.OrdinalIgnoreCase) ||
-                        string.IsNullOrWhiteSpace(candidate.SourcePath) ||
-                        string.IsNullOrWhiteSpace(candidate.DestPath))
+                    if (candidate == null || string.IsNullOrWhiteSpace(candidate.SourcePath))
                     {
                         continue;
                     }
 
-                    string srcPath = candidate.SourcePath;
-                    string destPath = candidate.DestPath;
+                    bool isMove = string.Equals(candidate.Action, OperationLogEntry.ActionMove, StringComparison.OrdinalIgnoreCase);
+                    bool isDedupeRecycle = string.Equals(candidate.Action, OperationLogEntry.ActionDedupeRecycle, StringComparison.OrdinalIgnoreCase);
+                    if (!isMove && !isDedupeRecycle)
+                    {
+                        continue;
+                    }
 
-                    if (!File.Exists(destPath))
+                    if (isMove)
+                    {
+                        if (string.IsNullOrWhiteSpace(candidate.DestPath))
+                        {
+                            continue;
+                        }
+
+                        if (!File.Exists(candidate.DestPath))
+                        {
+                            doc.Entries.RemoveAt(i);
+                            skippedDead++;
+                            continue;
+                        }
+
+                        return UndoMoveEntryLocked(trimmedRoot, doc, i, candidate, skippedDead);
+                    }
+
+                    if (candidate.IsExpired)
+                    {
+                        PersistSkippedDeadLocked(trimmedRoot, doc, skippedDead);
+                        return new UndoArchiveResult
+                        {
+                            Success = false,
+                            Action = OperationLogEntry.ActionDedupeRecycle,
+                            ErrorCode = "RecycleExpired",
+                            Message = "该判重回收件已过期（超过 30 天保留期并被清理），无法撤销恢复。" + FormatSkippedSuffix(skippedDead),
+                            RestoredSourcePath = candidate.SourcePath,
+                            OriginalDestPath = ResolveRecyclePath(candidate),
+                            RemainingCount = doc.Entries.Count
+                        };
+                    }
+
+                    string recyclePath = ResolveRecyclePath(candidate);
+                    if (string.IsNullOrWhiteSpace(recyclePath) || !File.Exists(recyclePath))
                     {
                         doc.Entries.RemoveAt(i);
                         skippedDead++;
                         continue;
                     }
 
-                    string skippedSuffix = FormatSkippedSuffix(skippedDead);
-
-                    if (File.Exists(srcPath) || Directory.Exists(srcPath))
-                    {
-                        PersistSkippedDeadLocked(trimmedRoot, doc, skippedDead);
-                        return new UndoArchiveResult
-                        {
-                            Success = false,
-                            ErrorCode = "SourceOccupied",
-                            Message = "原路径已被其他文件占用，已拒绝覆盖：" + srcPath + skippedSuffix,
-                            RestoredSourcePath = srcPath,
-                            OriginalDestPath = destPath,
-                            RemainingCount = doc.Entries.Count
-                        };
-                    }
-
-                    try
-                    {
-                        string srcDir = Path.GetDirectoryName(srcPath);
-                        if (!string.IsNullOrWhiteSpace(srcDir) && !Directory.Exists(srcDir))
-                        {
-                            Directory.CreateDirectory(srcDir);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        PersistSkippedDeadLocked(trimmedRoot, doc, skippedDead);
-                        return new UndoArchiveResult
-                        {
-                            Success = false,
-                            ErrorCode = "SourceDirError",
-                            Message = "无法恢复原目录：" + ex.Message + skippedSuffix,
-                            RestoredSourcePath = srcPath,
-                            OriginalDestPath = destPath,
-                            RemainingCount = doc.Entries.Count
-                        };
-                    }
-
-                    if (!FileSafetyHelper.SafeMove(destPath, srcPath))
-                    {
-                        PersistSkippedDeadLocked(trimmedRoot, doc, skippedDead);
-                        return new UndoArchiveResult
-                        {
-                            Success = false,
-                            ErrorCode = "MoveFailed",
-                            Message = "文件可能正在被其他程序占用，暂时无法撤销移动。" + skippedSuffix,
-                            RestoredSourcePath = srcPath,
-                            OriginalDestPath = destPath,
-                            RemainingCount = doc.Entries.Count
-                        };
-                    }
-
-                    LibraryIndexManager.RemoveFile(trimmedRoot, destPath);
-                    doc.Entries.RemoveAt(i);
-                    SaveDocumentLocked(trimmedRoot, doc);
-
-                    long restoredSize = candidate.SizeBytes;
-                    DateTime restoredLastWriteUtc = DateTime.UtcNow;
-                    try
-                    {
-                        var restoredInfo = new FileInfo(srcPath);
-                        if (restoredInfo.Exists)
-                        {
-                            restoredSize = restoredInfo.Length;
-                            restoredLastWriteUtc = restoredInfo.LastWriteTimeUtc;
-                        }
-                    }
-                    catch
-                    {
-                        // 读取还原文件属性失败时回退记录值，不影响撤销结果
-                    }
-
-                    UndoExemptionManager.AddExemption(trimmedRoot, srcPath, restoredSize, restoredLastWriteUtc);
-
-                    return new UndoArchiveResult
-                    {
-                        Success = true,
-                        Message = "已撤销最近归档并还原至：" + srcPath + skippedSuffix,
-                        RestoredSourcePath = srcPath,
-                        OriginalDestPath = destPath,
-                        RemainingCount = doc.Entries.Count
-                    };
+                    return UndoDedupeRecycleEntryLocked(trimmedRoot, doc, i, candidate, recyclePath, skippedDead);
                 }
 
                 PersistSkippedDeadLocked(trimmedRoot, doc, skippedDead);
@@ -319,6 +390,425 @@ namespace SlideKeeper.Core
                     RemainingCount = doc.Entries.Count
                 };
             }
+        }
+
+        private static UndoArchiveResult UndoMoveEntryLocked(
+            string trimmedRoot,
+            OperationLogDocument doc,
+            int entryIndex,
+            OperationLogEntry candidate,
+            int skippedDead)
+        {
+            string srcPath = candidate.SourcePath;
+            string destPath = candidate.DestPath;
+            string skippedSuffix = FormatSkippedSuffix(skippedDead);
+
+            if (File.Exists(srcPath) || Directory.Exists(srcPath))
+            {
+                PersistSkippedDeadLocked(trimmedRoot, doc, skippedDead);
+                return new UndoArchiveResult
+                {
+                    Success = false,
+                    Action = OperationLogEntry.ActionMove,
+                    ErrorCode = "SourceOccupied",
+                    Message = "原路径已被其他文件占用，已拒绝覆盖：" + srcPath + skippedSuffix,
+                    RestoredSourcePath = srcPath,
+                    OriginalDestPath = destPath,
+                    RemainingCount = doc.Entries.Count
+                };
+            }
+
+            string dirError;
+            if (!TryEnsureParentDirectory(srcPath, out dirError))
+            {
+                PersistSkippedDeadLocked(trimmedRoot, doc, skippedDead);
+                return new UndoArchiveResult
+                {
+                    Success = false,
+                    Action = OperationLogEntry.ActionMove,
+                    ErrorCode = "SourceDirError",
+                    Message = "无法恢复原目录：" + dirError + skippedSuffix,
+                    RestoredSourcePath = srcPath,
+                    OriginalDestPath = destPath,
+                    RemainingCount = doc.Entries.Count
+                };
+            }
+
+            if (!FileSafetyHelper.SafeMove(destPath, srcPath))
+            {
+                PersistSkippedDeadLocked(trimmedRoot, doc, skippedDead);
+                return new UndoArchiveResult
+                {
+                    Success = false,
+                    Action = OperationLogEntry.ActionMove,
+                    ErrorCode = "MoveFailed",
+                    Message = "文件可能正在被其他程序占用，暂时无法撤销移动。" + skippedSuffix,
+                    RestoredSourcePath = srcPath,
+                    OriginalDestPath = destPath,
+                    RemainingCount = doc.Entries.Count
+                };
+            }
+
+            LibraryIndexManager.RemoveFile(trimmedRoot, destPath);
+            doc.Entries.RemoveAt(entryIndex);
+            SaveDocumentLocked(trimmedRoot, doc);
+
+            long restoredSize;
+            DateTime restoredLastWriteUtc;
+            DateTime unusedLocal;
+            ReadRestoredFileAttributes(srcPath, candidate.SizeBytes, out restoredSize, out restoredLastWriteUtc, out unusedLocal);
+            UndoExemptionManager.AddExemption(trimmedRoot, srcPath, restoredSize, restoredLastWriteUtc);
+
+            return new UndoArchiveResult
+            {
+                Success = true,
+                Action = OperationLogEntry.ActionMove,
+                Message = "已撤销最近归档并还原至：" + srcPath + skippedSuffix,
+                RestoredSourcePath = srcPath,
+                OriginalDestPath = destPath,
+                RemainingCount = doc.Entries.Count
+            };
+        }
+
+        private static UndoArchiveResult UndoDedupeRecycleEntryLocked(
+            string trimmedRoot,
+            OperationLogDocument doc,
+            int entryIndex,
+            OperationLogEntry candidate,
+            string recyclePath,
+            int skippedDead)
+        {
+            string srcPath = candidate.SourcePath;
+            string skippedSuffix = FormatSkippedSuffix(skippedDead);
+
+            string actualRestorePath;
+            bool restoredWithRename;
+            if (!ResolveDedupeRestorePath(srcPath, out actualRestorePath, out restoredWithRename))
+            {
+                PersistSkippedDeadLocked(trimmedRoot, doc, skippedDead);
+                return new UndoArchiveResult
+                {
+                    Success = false,
+                    Action = OperationLogEntry.ActionDedupeRecycle,
+                    ErrorCode = "SourceDirError",
+                    Message = "无法恢复原目录：" + srcPath + skippedSuffix,
+                    RestoredSourcePath = srcPath,
+                    OriginalDestPath = recyclePath,
+                    RemainingCount = doc.Entries.Count
+                };
+            }
+
+            string dirError;
+            if (!TryEnsureParentDirectory(actualRestorePath, out dirError))
+            {
+                PersistSkippedDeadLocked(trimmedRoot, doc, skippedDead);
+                return new UndoArchiveResult
+                {
+                    Success = false,
+                    Action = OperationLogEntry.ActionDedupeRecycle,
+                    ErrorCode = "SourceDirError",
+                    Message = "无法恢复原目录：" + dirError + skippedSuffix,
+                    RestoredSourcePath = actualRestorePath,
+                    OriginalDestPath = recyclePath,
+                    RemainingCount = doc.Entries.Count
+                };
+            }
+
+            if (!FileSafetyHelper.SafeMove(recyclePath, actualRestorePath))
+            {
+                PersistSkippedDeadLocked(trimmedRoot, doc, skippedDead);
+                return new UndoArchiveResult
+                {
+                    Success = false,
+                    Action = OperationLogEntry.ActionDedupeRecycle,
+                    ErrorCode = "MoveFailed",
+                    Message = "文件可能正在被其他程序占用，暂时无法从回收区恢复。" + skippedSuffix,
+                    RestoredSourcePath = actualRestorePath,
+                    OriginalDestPath = recyclePath,
+                    RemainingCount = doc.Entries.Count
+                };
+            }
+
+            TryDeleteEmptyRecycleDateDir(trimmedRoot, recyclePath);
+
+            doc.Entries.RemoveAt(entryIndex);
+            SaveDocumentLocked(trimmedRoot, doc);
+
+            long restoredSize;
+            DateTime restoredLastWriteUtc;
+            DateTime restoredLastWriteLocal;
+            ReadRestoredFileAttributes(
+                actualRestorePath,
+                candidate.SizeBytes,
+                out restoredSize,
+                out restoredLastWriteUtc,
+                out restoredLastWriteLocal);
+
+            TryUpsertRestoredLibraryFileIfInside(trimmedRoot, actualRestorePath, restoredSize, restoredLastWriteLocal);
+            UndoExemptionManager.AddExemption(trimmedRoot, actualRestorePath, restoredSize, restoredLastWriteUtc);
+
+            string msg = restoredWithRename
+                ? "原路径已被占用，已安全恢复至：" + actualRestorePath + skippedSuffix
+                : "已撤销判重回收并还原至：" + actualRestorePath + skippedSuffix;
+
+            return new UndoArchiveResult
+            {
+                Success = true,
+                Action = OperationLogEntry.ActionDedupeRecycle,
+                RestoredWithRename = restoredWithRename,
+                Message = msg,
+                RestoredSourcePath = actualRestorePath,
+                OriginalDestPath = recyclePath,
+                RemainingCount = doc.Entries.Count
+            };
+        }
+
+        internal static bool ResolveDedupeRestorePath(string originalSourcePath, out string actualRestorePath, out bool restoredWithRename)
+        {
+            actualRestorePath = string.Empty;
+            restoredWithRename = false;
+            if (string.IsNullOrWhiteSpace(originalSourcePath))
+            {
+                return false;
+            }
+
+            string trimmed = originalSourcePath.Trim();
+            if (!File.Exists(trimmed) && !Directory.Exists(trimmed))
+            {
+                actualRestorePath = trimmed;
+                return true;
+            }
+
+            string dir = Path.GetDirectoryName(trimmed);
+            string fileName = Path.GetFileName(trimmed);
+            if (string.IsNullOrWhiteSpace(dir) || string.IsNullOrWhiteSpace(fileName))
+            {
+                return false;
+            }
+
+            string stem = Path.GetFileNameWithoutExtension(fileName);
+            string ext = Path.GetExtension(fileName);
+
+            string firstCandidate = BuildUniqueRestoreCandidate(dir, stem, " (已恢复)", ext);
+            if (!File.Exists(firstCandidate) && !Directory.Exists(firstCandidate))
+            {
+                actualRestorePath = firstCandidate;
+                restoredWithRename = true;
+                return true;
+            }
+
+            for (int index = 2; index < int.MaxValue; index++)
+            {
+                string suffix = " (已恢复 " + index.ToString(CultureInfo.InvariantCulture) + ")";
+                string candidate = BuildUniqueRestoreCandidate(dir, stem, suffix, ext);
+                if (!File.Exists(candidate) && !Directory.Exists(candidate))
+                {
+                    actualRestorePath = candidate;
+                    restoredWithRename = true;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static string BuildUniqueRestoreCandidate(string dir, string stem, string suffix, string ext)
+        {
+            const int maxRestorePathLength = 240;
+            string candidate = Path.Combine(dir, stem + suffix + ext);
+            if (candidate.Length <= maxRestorePathLength)
+            {
+                return candidate;
+            }
+
+            int dirPrefixLen = Path.Combine(dir, "x").Length - 1;
+            int maxStemLen = maxRestorePathLength - dirPrefixLen - suffix.Length - ext.Length;
+            if (maxStemLen <= 0)
+            {
+                return candidate;
+            }
+
+            string trimmedStem = stem.Length > maxStemLen ? stem.Substring(0, maxStemLen) : stem;
+            if (trimmedStem.Length > 0 && char.IsHighSurrogate(trimmedStem[trimmedStem.Length - 1]))
+            {
+                trimmedStem = trimmedStem.Substring(0, trimmedStem.Length - 1);
+            }
+
+            return Path.Combine(dir, trimmedStem + suffix + ext);
+        }
+
+        private static bool TryEnsureParentDirectory(string filePath, out string errorMessage)
+        {
+            errorMessage = string.Empty;
+            try
+            {
+                string dir = Path.GetDirectoryName(filePath);
+                if (!string.IsNullOrWhiteSpace(dir) && !Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                errorMessage = ex.Message;
+                return false;
+            }
+        }
+
+        private static void ReadRestoredFileAttributes(
+            string filePath,
+            long fallbackSize,
+            out long restoredSize,
+            out DateTime restoredLastWriteUtc,
+            out DateTime restoredLastWriteLocal)
+        {
+            restoredSize = fallbackSize;
+            restoredLastWriteUtc = DateTime.UtcNow;
+            restoredLastWriteLocal = DateTime.Now;
+            try
+            {
+                var info = new FileInfo(filePath);
+                if (info.Exists)
+                {
+                    restoredSize = info.Length;
+                    restoredLastWriteUtc = info.LastWriteTimeUtc;
+                    restoredLastWriteLocal = info.LastWriteTime;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void TryUpsertRestoredLibraryFileIfInside(
+            string libraryRoot,
+            string restoredPath,
+            long restoredSize,
+            DateTime restoredLastWriteLocal)
+        {
+            try
+            {
+                string subject = DedupeRecycleManager.ExtractSubjectFromLibraryPath(libraryRoot, restoredPath);
+                if (string.IsNullOrEmpty(subject))
+                {
+                    return;
+                }
+
+                if (!File.Exists(LibraryIndexManager.GetIndexPath(libraryRoot)))
+                {
+                    return;
+                }
+
+                LibraryIndexManager.UpsertFile(
+                    libraryRoot,
+                    restoredPath,
+                    subject,
+                    restoredSize,
+                    restoredLastWriteLocal,
+                    restoredLastWriteLocal,
+                    false);
+            }
+            catch
+            {
+            }
+        }
+
+        private static void TryDeleteEmptyRecycleDateDir(string libraryRoot, string recyclePath)
+        {
+            try
+            {
+                string recycleRoot = NormalizePathForComparison(DedupeRecycleManager.GetRecycleRoot(libraryRoot));
+                string dateDir = Path.GetDirectoryName(recyclePath);
+                if (string.IsNullOrEmpty(recycleRoot) || string.IsNullOrWhiteSpace(dateDir))
+                {
+                    return;
+                }
+
+                string parentOfDateDir = NormalizePathForComparison(Path.GetDirectoryName(dateDir));
+                if (!string.Equals(parentOfDateDir, recycleRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                if (Directory.Exists(dateDir))
+                {
+                    using (var enumerator = Directory.EnumerateFileSystemEntries(dateDir).GetEnumerator())
+                    {
+                        if (!enumerator.MoveNext())
+                        {
+                            Directory.Delete(dateDir, false);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool IsValidPeekableEntry(OperationLogEntry entry)
+        {
+            if (entry == null || string.IsNullOrWhiteSpace(entry.SourcePath))
+            {
+                return false;
+            }
+
+            if (string.Equals(entry.Action, OperationLogEntry.ActionDedupeRecycle, StringComparison.OrdinalIgnoreCase))
+            {
+                return !string.IsNullOrWhiteSpace(entry.RecyclePath) || !string.IsNullOrWhiteSpace(entry.DestPath);
+            }
+
+            return !string.IsNullOrWhiteSpace(entry.DestPath);
+        }
+
+        private static string ResolveRecyclePath(OperationLogEntry entry)
+        {
+            if (entry == null)
+            {
+                return string.Empty;
+            }
+
+            return !string.IsNullOrWhiteSpace(entry.RecyclePath)
+                ? entry.RecyclePath
+                : (entry.DestPath ?? string.Empty);
+        }
+
+        private static void TrimOverflowEntriesLocked(OperationLogDocument doc)
+        {
+            int excess = doc.Entries.Count - OperationLogDocument.MaxEntries;
+            if (excess > 0)
+            {
+                doc.Entries.RemoveRange(0, excess);
+            }
+        }
+
+        private static bool IsRecyclePathDateExpired(string recyclePath, DateTime cutoffDateLocal)
+        {
+            try
+            {
+                string dateDir = Path.GetDirectoryName(recyclePath);
+                string folderName = string.IsNullOrEmpty(dateDir) ? string.Empty : Path.GetFileName(dateDir);
+                DateTime folderDate;
+                return DedupeRecycleManager.TryParseRecycleDateFolder(folderName, out folderDate)
+                    && folderDate.Date < cutoffDateLocal.Date;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsEntryTimestampExpired(string rawTimestamp, DateTime cutoffDateLocal)
+        {
+            DateTime parsed;
+            if (!LibraryIndexManager.TryParseTimestamp(rawTimestamp, out parsed))
+            {
+                return false;
+            }
+
+            return parsed.Date < cutoffDateLocal.Date;
         }
 
         private static string FormatSkippedSuffix(int skippedDead)

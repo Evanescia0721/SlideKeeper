@@ -1,8 +1,10 @@
 // 递归补扫用户桌面、公共桌面、下载与文档目录中的课件文件并串行低优先级入队（带深度/属性/路径排除与条目上限边界）
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Threading;
+using SlideKeeper.Core;
 using SlideKeeper.Core.Models;
 
 namespace SlideKeeper.Agent
@@ -44,17 +46,26 @@ namespace SlideKeeper.Agent
             public bool VisitedLimitReached { get; set; }
             public bool EnqueuedLimitReached { get; set; }
             public bool SkippedBecauseReentrant { get; set; }
+            public bool Completed { get; set; }
         }
+
+        private static readonly Lazy<ClassifierEngine> DefaultClassifier = new Lazy<ClassifierEngine>(
+            () => new ClassifierEngine(ConfigManager.LoadOrCreateDefaults(null).Rules, null));
 
         private readonly AppConfig _config;
         private readonly Func<string, bool> _enqueueMoveFunc;
         private readonly Func<string, bool> _enqueueChatCopyFunc;
+        internal Func<string, bool> HasVerifiedCopy { get; set; }
+        private readonly Func<string, bool> _enqueueAutoArchiveFunc;
         private readonly IEnumerable<ScanRootEntry> _rootsOverride;
         private readonly string _appDirectoryOverride;
         private readonly Func<Environment.SpecialFolder, string> _folderProvider;
         private readonly Func<IEnumerable<ScanRootEntry>> _extraRootsProvider;
         private readonly Func<DateTime> _nowProvider;
         private readonly Action _onDesktop24HourFileEnqueued;
+        private readonly Func<ClassifierEngine> _classifierProvider;
+        private readonly Func<IEnumerable<string>> _autoArchiveExcludedDirsProvider;
+        private readonly Func<bool> _isPausedProvider;
         private readonly int _maxDepth;
         private readonly int _maxVisitedEntries;
         private readonly int _maxEnqueuedCandidates;
@@ -125,17 +136,25 @@ namespace SlideKeeper.Agent
             int maxEnqueuedCandidates,
             Func<DateTime> nowProvider,
             Action onDesktop24HourFileEnqueued,
-            Func<string, bool> enqueueChatCopyFunc = null)
+            Func<string, bool> enqueueChatCopyFunc = null,
+            Func<ClassifierEngine> classifierProvider = null,
+            Func<IEnumerable<string>> autoArchiveExcludedDirsProvider = null,
+            Func<bool> isPausedProvider = null,
+            Func<string, bool> enqueueAutoArchiveFunc = null)
         {
             _config = config ?? new AppConfig();
             _enqueueMoveFunc = enqueueMoveFunc ?? (_ => false);
             _enqueueChatCopyFunc = enqueueChatCopyFunc;
+            _enqueueAutoArchiveFunc = enqueueAutoArchiveFunc;
             _rootsOverride = rootsOverride;
             _appDirectoryOverride = appDirectoryOverride;
             _folderProvider = folderProvider ?? SafeGetSpecialFolder;
             _extraRootsProvider = extraRootsProvider;
             _nowProvider = nowProvider ?? (() => DateTime.Now);
             _onDesktop24HourFileEnqueued = onDesktop24HourFileEnqueued;
+            _classifierProvider = classifierProvider;
+            _autoArchiveExcludedDirsProvider = autoArchiveExcludedDirsProvider;
+            _isPausedProvider = isPausedProvider ?? (() => SerialMoveQueue.Instance.Paused);
             _maxDepth = Math.Max(0, maxDepth);
             _maxVisitedEntries = Math.Max(1, maxVisitedEntries);
             _maxEnqueuedCandidates = Math.Max(1, maxEnqueuedCandidates);
@@ -148,7 +167,12 @@ namespace SlideKeeper.Agent
 
         public bool StartBackgroundSweep()
         {
-            if (_disposed)
+            return StartBackgroundSweep(false);
+        }
+
+        internal bool StartBackgroundSweep(bool frequentOnly)
+        {
+            if (_disposed || _isPausedProvider())
             {
                 return false;
             }
@@ -161,7 +185,7 @@ namespace SlideKeeper.Agent
 
             try
             {
-                var thread = new Thread(BackgroundSweepWorker)
+                var thread = new Thread(() => BackgroundSweepWorker(frequentOnly))
                 {
                     Name = "SlideKeeper.UserFolderSweeper",
                     IsBackground = true,
@@ -201,7 +225,7 @@ namespace SlideKeeper.Agent
             return summary != null ? summary.TotalEnqueuedFiles : 0;
         }
 
-        internal SweepSummary SweepWithSummary()
+        internal SweepSummary SweepWithSummary(ScanScope scope = ScanScope.User, Func<bool> stop = null)
         {
             if (_disposed)
             {
@@ -216,7 +240,7 @@ namespace SlideKeeper.Agent
 
             try
             {
-                return ExecuteSweepCore();
+                return ExecuteSweepCore(scope, stop);
             }
             finally
             {
@@ -234,6 +258,15 @@ namespace SlideKeeper.Agent
             return _rootsOverride != null
                 ? SweepPathHelper.FilterAndDeduplicateRoots(_rootsOverride, Directory.Exists, excludedDirs)
                 : ResolveScanRoots(_folderProvider, Directory.Exists, excludedDirs);
+        }
+
+        internal List<ScanRootEntry> GetEffectiveAutoArchiveRoots()
+        {
+            string appDir = !string.IsNullOrWhiteSpace(_appDirectoryOverride)
+                ? _appDirectoryOverride
+                : AppDomain.CurrentDomain.BaseDirectory;
+            List<string> excludedDirs = BuildAutoArchiveExcludedDirectories(_config.LibraryRoot, appDir);
+            return ResolveAutoArchiveExecutionRoots(excludedDirs);
         }
 
         private List<ScanRootEntry> ResolveSweepExecutionRoots(IReadOnlyList<string> excludedDirs)
@@ -420,11 +453,11 @@ namespace SlideKeeper.Agent
             }
         }
 
-        private void BackgroundSweepWorker()
+        private void BackgroundSweepWorker(bool frequentOnly)
         {
             try
             {
-                ExecuteSweepCore();
+                ExecuteSweepCore(frequentOnly ? ScanScope.Chat | ScanScope.Drop : ScanScope.User, null);
             }
             catch (Exception ex)
             {
@@ -441,7 +474,7 @@ namespace SlideKeeper.Agent
             }
         }
 
-        private SweepSummary ExecuteSweepCore()
+        private SweepSummary ExecuteSweepCore(ScanScope scope, Func<bool> stop)
         {
             SweepSummary summary = SweepPathHelper.CreateEmptySummary(false);
 
@@ -454,19 +487,24 @@ namespace SlideKeeper.Agent
 
                 List<ScanRootEntry> roots = ResolveSweepExecutionRoots(excludedDirs);
                 List<string> nonChatExcludedDirs = BuildNonChatExcludedDirectories(excludedDirs, roots);
+                // 即使本轮只扫文档，也排除已由聊天巡检负责的子树。
+                roots.RemoveAll(root => (scope & (root.IsChatRoot ? ScanScope.Chat :
+                    IsDesktopRootEntry(root) ? ScanScope.Desktop : ScanScope.Documents)) == 0);
 
                 summary = SweepPathHelper.ExecuteSweep(new SweepPathHelper.TraversalOptions
                 {
                     SweeperName = "UserFolderSweeper",
                     Config = _config,
-                    EnqueueMoveFunc = _enqueueMoveFunc,
-                    EnqueueChatCopyFunc = _enqueueChatCopyFunc ?? _enqueueMoveFunc,
+                    EnqueueMoveFunc = path => ChatSourceGuard.IsProtected(path, _config)
+                        ? _enqueueChatCopyFunc != null && _enqueueChatCopyFunc(path)
+                        : _enqueueMoveFunc(path),
+                    EnqueueChatCopyFunc = _enqueueChatCopyFunc ?? (_ => false),
                     PreEnqueuePredicateSelector = SelectPreEnqueuePredicate,
                     RootExcludedDirsSelector = root => (root != null && root.IsChatRoot) ? excludedDirs : nonChatExcludedDirs,
                     Roots = roots,
                     ExcludedDirs = excludedDirs,
                     ShouldSkipDirectoryName = null,
-                    IsDisposed = () => _disposed,
+                    IsDisposed = () => _disposed || (stop != null ? stop() : _isPausedProvider()),
                     OnFileEnqueued = OnSweepFileEnqueued,
                     MaxDepth = _maxDepth,
                     MaxVisitedEntries = _maxVisitedEntries,
@@ -474,6 +512,14 @@ namespace SlideKeeper.Agent
                 });
 
                 AgentLog.Info(SweepPathHelper.FormatSummaryLogLine("UserFolderSweeper", summary));
+
+                if (stop != null && stop()) return summary;
+                SweepSummary autoArchiveSummary = (scope & ScanScope.Drop) == 0 ? null : ExecuteAutoArchivePass(appDir, stop);
+                if (autoArchiveSummary != null)
+                {
+                    MergeSweepSummaries(summary, autoArchiveSummary);
+                }
+                summary.Completed = !_disposed && (stop == null || !stop());
             }
             catch (Exception ex)
             {
@@ -481,6 +527,210 @@ namespace SlideKeeper.Agent
             }
 
             return summary;
+        }
+
+        private SweepSummary ExecuteAutoArchivePass(string appDir, Func<bool> stop)
+        {
+            if (_config == null || _config.AutoArchiveFolders == null || _config.AutoArchiveFolders.Count == 0)
+            {
+                return null;
+            }
+
+            if (_isPausedProvider != null && _isPausedProvider())
+            {
+                AgentLog.Info("自动收集已暂停，跳过投递目录归档扫描");
+                return null;
+            }
+
+            List<string> autoExcludedDirs = BuildAutoArchiveExcludedDirectories(_config.LibraryRoot, appDir);
+            List<ScanRootEntry> autoRoots = ResolveAutoArchiveExecutionRoots(autoExcludedDirs);
+            if (autoRoots.Count == 0)
+            {
+                return null;
+            }
+
+            ClassifierEngine classifier = ResolveClassifier();
+            SweepSummary autoSummary = SweepPathHelper.ExecuteSweep(new SweepPathHelper.TraversalOptions
+            {
+                SweeperName = "AutoArchiveSweeper",
+                Config = _config,
+                EnqueueMoveFunc = _enqueueAutoArchiveFunc ?? _enqueueMoveFunc,
+                ClassificationGuardrail = classifier,
+                Roots = autoRoots,
+                ExcludedDirs = autoExcludedDirs,
+                ShouldSkipDirectoryName = DriveSweeper.IsBlacklistedDirectoryName,
+                IsDisposed = () => _disposed || (stop != null ? stop() : _isPausedProvider()),
+                MaxDepth = _maxDepth,
+                MaxVisitedEntries = _maxVisitedEntries,
+                MaxEnqueuedCandidates = _maxEnqueuedCandidates
+            });
+
+            AgentLog.Info(SweepPathHelper.FormatSummaryLogLine("AutoArchiveSweeper", autoSummary));
+            if (autoSummary.TotalSkippedUnclassifiedFiles > 0)
+            {
+                AgentLog.Info(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "AutoArchiveSweeper 本次投递目录扫描跳过未分类文件 {0} 个",
+                    autoSummary.TotalSkippedUnclassifiedFiles));
+            }
+
+            return autoSummary;
+        }
+
+        private static void MergeSweepSummaries(SweepSummary target, SweepSummary source)
+        {
+            if (target == null || source == null)
+            {
+                return;
+            }
+
+            if (source.Roots != null && source.Roots.Count > 0)
+            {
+                if (target.Roots == null)
+                {
+                    target.Roots = new List<RootSweepStats>();
+                }
+
+                target.Roots.AddRange(source.Roots);
+            }
+
+            target.TotalVisitedEntries += source.TotalVisitedEntries;
+            target.TotalScannedFiles += source.TotalScannedFiles;
+            target.TotalEnqueuedFiles += source.TotalEnqueuedFiles;
+            target.TotalPreviewCandidates += source.TotalPreviewCandidates;
+            target.TotalSkippedEntries += source.TotalSkippedEntries;
+            target.TotalSkippedUnclassifiedFiles += source.TotalSkippedUnclassifiedFiles;
+            target.HasClassificationGuardrail = target.HasClassificationGuardrail || source.HasClassificationGuardrail;
+            target.VisitedLimitReached = target.VisitedLimitReached || source.VisitedLimitReached;
+            target.EnqueuedLimitReached = target.EnqueuedLimitReached || source.EnqueuedLimitReached;
+        }
+
+        private List<string> BuildAutoArchiveExcludedDirectories(string libraryRoot, string appDir)
+        {
+            if (_autoArchiveExcludedDirsProvider == null)
+            {
+                string docs = TryGetFolderPath(_folderProvider, Environment.SpecialFolder.MyDocuments);
+                return AutoArchiveExclusionHelper.BuildAutoArchiveExcludedSubtrees(
+                    libraryRoot,
+                    appDir,
+                    docs,
+                    _config != null ? _config.WatchPaths : null);
+            }
+
+            var raw = new List<string>();
+            if (!string.IsNullOrWhiteSpace(libraryRoot))
+            {
+                raw.Add(libraryRoot);
+            }
+
+            if (!string.IsNullOrWhiteSpace(appDir))
+            {
+                raw.Add(appDir);
+            }
+
+            if (_config != null && _config.WatchPaths != null)
+            {
+                for (int i = 0; i < _config.WatchPaths.Count; i++)
+                {
+                    WatchPathEntry entry = _config.WatchPaths[i];
+                    if (entry != null
+                        && !string.IsNullOrWhiteSpace(entry.Path)
+                        && !string.Equals(entry.Path.Trim(), "auto", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string normalizedWatch = SweepPathHelper.NormalizeDirectoryPath(entry.Path);
+                        if (!string.IsNullOrEmpty(normalizedWatch)
+                            && !SweepPathHelper.IsWindowsDriveRootOnly(normalizedWatch)
+                            && !string.Equals(normalizedWatch, "/", StringComparison.Ordinal))
+                        {
+                            raw.Add(normalizedWatch);
+                        }
+                    }
+                }
+            }
+
+            try
+            {
+                IEnumerable<string> extra = _autoArchiveExcludedDirsProvider();
+                if (extra != null)
+                {
+                    foreach (string path in extra)
+                    {
+                        if (!string.IsNullOrWhiteSpace(path))
+                        {
+                            raw.Add(path);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // 排除目录探测失败时保留基础排除清单，不阻断扫描
+            }
+
+            return AutoArchiveExclusionHelper.NormalizeExclusionList(raw);
+        }
+
+        private List<ScanRootEntry> ResolveAutoArchiveExecutionRoots(IReadOnlyList<string> autoExcludedDirs)
+        {
+            var results = new List<ScanRootEntry>();
+            if (_config == null || _config.AutoArchiveFolders == null || _config.AutoArchiveFolders.Count == 0)
+            {
+                return results;
+            }
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < _config.AutoArchiveFolders.Count; i++)
+            {
+                string raw = _config.AutoArchiveFolders[i];
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    continue;
+                }
+
+                string normalized = SweepPathHelper.NormalizeDirectoryPath(raw);
+                if (string.IsNullOrEmpty(normalized) || !Directory.Exists(normalized))
+                {
+                    continue;
+                }
+
+                string unusedReason;
+                if (AutoArchiveExclusionHelper.IsExcludedAutoArchiveFolder(normalized, autoExcludedDirs, out unusedReason))
+                {
+                    continue;
+                }
+
+                if (seen.Add(normalized))
+                {
+                    results.Add(new ScanRootEntry
+                    {
+                        Label = "投递目录",
+                        Path = normalized
+                    });
+                }
+            }
+
+            return results;
+        }
+
+        private ClassifierEngine ResolveClassifier()
+        {
+            if (_classifierProvider != null)
+            {
+                try
+                {
+                    ClassifierEngine provided = _classifierProvider();
+                    if (provided != null)
+                    {
+                        return provided;
+                    }
+                }
+                catch
+                {
+                    // 提供器异常时回落默认分类器，确保分类护栏始终生效
+                }
+            }
+
+            return DefaultClassifier.Value;
         }
 
         private static List<string> BuildNonChatExcludedDirectories(
@@ -514,6 +764,7 @@ namespace SlideKeeper.Agent
 
         private Func<string, bool> SelectPreEnqueuePredicate(ScanRootEntry root)
         {
+            if (root.IsChatRoot && HasVerifiedCopy != null) return path => !HasVerifiedCopy(path);
             if (IsDesktopRootEntry(root))
             {
                 return ShouldEnqueueDesktopCandidate;

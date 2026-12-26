@@ -14,7 +14,7 @@ namespace SlideKeeper.Agent
         public const string DesktopSweepBalloonMessage = "桌面上的课件已自动收进课件库";
 
         private static readonly TimeSpan InitialDelay = TimeSpan.FromMinutes(2);
-        private static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(30);
+        private static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(10);
         private static readonly TimeSpan DefaultSweepTime = new TimeSpan(17, 30, 0);
         private static readonly TimeSpan DailyIdleGrace = TimeSpan.FromMinutes(30);
 
@@ -115,7 +115,7 @@ namespace SlideKeeper.Agent
             }
 
             _timer = new Timer(OnTimerTick, null, InitialDelay, SweepInterval);
-            AgentLog.Info("DesktopSweeper 启动完成，2 分钟后首次巡检，之后每 30 分钟一次");
+            AgentLog.Info("DesktopSweeper 启动完成，2 分钟后首次巡检，之后每 10 分钟一次");
         }
 
         public int SweepScheduled()

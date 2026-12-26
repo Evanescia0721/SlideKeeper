@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.Serialization;
@@ -72,9 +73,59 @@ namespace SlideKeeper.Viewer
     }
 
     /// <summary>
-    /// 自定义 AI 设置，存课件库 _Config/ai-settings.json（本机文件，Key 明文，
-    /// 只在本机使用）。UseCustom 只在带中转的版本里有意义：true 表示不用内置
-    /// 中转、改走自定义直连；不带中转的版本（v1.6.4）恒走自定义。
+    /// 密钥保护抽象：生产环境使用 Windows DPAPI CurrentUser 加密 API Key，
+    /// 单元测试可注入 fake 以覆盖迁移与加密失败路径。
+    /// </summary>
+    public interface ISecretProtector
+    {
+        string Protect(string plaintext);
+        string Unprotect(string protectedText);
+    }
+
+    /// <summary>
+    /// 基于 Windows DPAPI（DataProtectionScope.CurrentUser）的密钥保护实现。
+    /// </summary>
+    public sealed class DpapiSecretProtector : ISecretProtector
+    {
+        private static readonly byte[] FixedEntropy =
+            Encoding.UTF8.GetBytes("SlideKeeper.AiCustomSettings.DPAPI.v1");
+
+        public string Protect(string plaintext)
+        {
+            if (string.IsNullOrEmpty(plaintext))
+            {
+                return string.Empty;
+            }
+
+            byte[] plainBytes = Encoding.UTF8.GetBytes(plaintext);
+            byte[] protectedBytes = ProtectedData.Protect(
+                plainBytes,
+                FixedEntropy,
+                DataProtectionScope.CurrentUser);
+            return Convert.ToBase64String(protectedBytes);
+        }
+
+        public string Unprotect(string protectedText)
+        {
+            if (string.IsNullOrWhiteSpace(protectedText))
+            {
+                return string.Empty;
+            }
+
+            byte[] protectedBytes = Convert.FromBase64String(protectedText.Trim());
+            byte[] plainBytes = ProtectedData.Unprotect(
+                protectedBytes,
+                FixedEntropy,
+                DataProtectionScope.CurrentUser);
+            return Encoding.UTF8.GetString(plainBytes);
+        }
+    }
+
+    /// <summary>
+    /// 自定义 AI 设置：内存中持有明文 ApiKey 供请求使用，落盘至课件库
+    /// _Config/ai-settings.json 时改用 DPAPI CurrentUser 密文字段（apiKeyProtected），
+    /// 不再写入明文 Key。UseCustom 只在带中转的版本里有意义：true 表示不用内置
+    /// 中转、改走自定义直连；不带中转的版本恒走自定义。
     /// </summary>
     [DataContract]
     public sealed class AiCustomSettings
@@ -162,6 +213,38 @@ namespace SlideKeeper.Viewer
     public static class AiCustomSettingsStore
     {
         public const string SettingsFileName = "ai-settings.json";
+        private static readonly object SyncRoot = new object();
+        private static readonly ISecretProtector DefaultProtector = new DpapiSecretProtector();
+
+        [DataContract]
+        private sealed class AiCustomSettingsStorageDto
+        {
+            [DataMember(Name = "UseCustom", Order = 1)]
+            public bool UseCustom { get; set; }
+
+            [DataMember(Name = "PresetId", Order = 2)]
+            public string PresetId { get; set; }
+
+            [DataMember(Name = "BaseUrl", Order = 3)]
+            public string BaseUrl { get; set; }
+
+            // 旧明文字段仅用于加载迁移；保存时永远置 null 且 EmitDefaultValue=false，绝不写出明文
+            [DataMember(Name = "ApiKey", Order = 4, EmitDefaultValue = false)]
+            public string LegacyApiKey { get; set; }
+
+            [DataMember(Name = "Model", Order = 5)]
+            public string Model { get; set; }
+
+            [DataMember(Name = "apiKeyProtected", Order = 6, EmitDefaultValue = false)]
+            public string ApiKeyProtected { get; set; }
+
+            // 兼容大小写变体（只读迁移）
+            [DataMember(Name = "apiKey", Order = 7, EmitDefaultValue = false)]
+            public string LegacyApiKeyLower { get; set; }
+
+            [DataMember(Name = "ApiKeyProtected", Order = 8, EmitDefaultValue = false)]
+            public string ApiKeyProtectedUpper { get; set; }
+        }
 
         public static string GetSettingsPath(string configDir)
         {
@@ -172,50 +255,331 @@ namespace SlideKeeper.Viewer
 
         public static AiCustomSettings Load(string configDir)
         {
+            return Load(configDir, null);
+        }
+
+        public static AiCustomSettings Load(string configDir, ISecretProtector protector)
+        {
+            ISecretProtector effectiveProtector = protector ?? DefaultProtector;
             try
             {
                 string path = GetSettingsPath(configDir);
-                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                if (string.IsNullOrEmpty(path))
                 {
                     return new AiCustomSettings();
                 }
 
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                lock (SyncRoot)
                 {
-                    var serializer = new DataContractJsonSerializer(typeof(AiCustomSettings));
-                    var settings = serializer.ReadObject(stream) as AiCustomSettings;
-                    return settings ?? new AiCustomSettings();
+                    if (!File.Exists(path))
+                    {
+                        return new AiCustomSettings();
+                    }
+
+                    AiCustomSettingsStorageDto dto;
+                    byte[] rawBytes = File.ReadAllBytes(path);
+                    int offset = rawBytes.Length >= 3
+                        && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF
+                        ? 3
+                        : 0;
+                    using (var stream = new MemoryStream(rawBytes, offset, rawBytes.Length - offset))
+                    {
+                        var serializer = new DataContractJsonSerializer(typeof(AiCustomSettingsStorageDto));
+                        dto = serializer.ReadObject(stream) as AiCustomSettingsStorageDto;
+                    }
+
+                    if (dto == null)
+                    {
+                        return new AiCustomSettings();
+                    }
+
+                    string protectedText = FirstNonEmptyTrimmed(dto.ApiKeyProtected, dto.ApiKeyProtectedUpper);
+                    string legacyPlain = FirstNonEmptyRaw(dto.LegacyApiKey, dto.LegacyApiKeyLower);
+                    bool hasLegacyField = dto.LegacyApiKey != null
+                        || dto.LegacyApiKeyLower != null
+                        || dto.ApiKeyProtectedUpper != null;
+
+                    string resolvedKey = string.Empty;
+                    bool decryptedFromProtected = false;
+                    bool needsMigration = false;
+
+                    if (!string.IsNullOrEmpty(protectedText))
+                    {
+                        try
+                        {
+                            resolvedKey = effectiveProtector.Unprotect(protectedText) ?? string.Empty;
+                            decryptedFromProtected = !string.IsNullOrEmpty(resolvedKey);
+                        }
+                        catch (Exception ex)
+                        {
+                            Trace.TraceWarning("AiCustomSettingsStore 解密 API Key 失败: " + ex.GetType().Name);
+                            resolvedKey = string.Empty;
+                        }
+                    }
+
+                    if (!decryptedFromProtected && !string.IsNullOrEmpty(legacyPlain))
+                    {
+                        resolvedKey = legacyPlain;
+                        needsMigration = true;
+                    }
+                    else if (hasLegacyField)
+                    {
+                        needsMigration = true;
+                    }
+
+                    var result = new AiCustomSettings
+                    {
+                        UseCustom = dto.UseCustom,
+                        PresetId = string.IsNullOrWhiteSpace(dto.PresetId)
+                            ? AiProviderPresets.DeepSeekId
+                            : dto.PresetId,
+                        BaseUrl = dto.BaseUrl ?? string.Empty,
+                        ApiKey = resolvedKey,
+                        Model = dto.Model ?? string.Empty
+                    };
+
+                    if (needsMigration)
+                    {
+                        if (TryMigrateToProtectedFileLocked(
+                            configDir,
+                            path,
+                            result,
+                            decryptedFromProtected ? protectedText : null,
+                            effectiveProtector))
+                        {
+                            CleanupBackupFiles(configDir, path);
+                        }
+                    }
+                    else
+                    {
+                        CleanupBackupFiles(configDir, path);
+                    }
+
+                    return result;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                Trace.TraceWarning("AiCustomSettingsStore 读取设置失败: " + ex.GetType().Name);
                 return new AiCustomSettings();
             }
         }
 
         public static bool Save(string configDir, AiCustomSettings settings)
         {
+            string unused;
+            return TrySave(configDir, settings, out unused, null);
+        }
+
+        public static bool Save(string configDir, AiCustomSettings settings, ISecretProtector protector)
+        {
+            string unused;
+            return TrySave(configDir, settings, out unused, protector);
+        }
+
+        public static bool TrySave(string configDir, AiCustomSettings settings, out string errorMessage)
+        {
+            return TrySave(configDir, settings, out errorMessage, null);
+        }
+
+        public static bool TrySave(
+            string configDir,
+            AiCustomSettings settings,
+            out string errorMessage,
+            ISecretProtector protector)
+        {
+            errorMessage = null;
             if (settings == null)
             {
+                errorMessage = "AI 设置不能为空。";
                 return false;
             }
 
+            ISecretProtector effectiveProtector = protector ?? DefaultProtector;
             try
             {
                 string path = GetSettingsPath(configDir);
                 if (string.IsNullOrEmpty(path))
                 {
+                    errorMessage = "未找到有效的配置目录，无法保存 AI 设置。";
                     return false;
                 }
 
-                // 原子替换（临时文件写完再换名）：写一半崩溃也不会把 Key 文件截成空的，
-                // 也不会和后台读设置撞独占锁（Neon 复审修复）
-                return JsonFileHelper.TrySaveJsonAtomic(path, settings);
+                string protectedKey = null;
+                if (!string.IsNullOrWhiteSpace(settings.ApiKey))
+                {
+                    try
+                    {
+                        protectedKey = effectiveProtector.Protect(settings.ApiKey);
+                    }
+                    catch (Exception ex)
+                    {
+                        Trace.TraceWarning("AiCustomSettingsStore 加密保护 API Key 失败: " + ex.GetType().Name);
+                        errorMessage = "加密保存 API Key 失败（DPAPI 不可用），未写入任何明文设置。";
+                        return false;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(protectedKey))
+                    {
+                        errorMessage = "加密保存 API Key 失败（密文为空），未写入任何明文设置。";
+                        return false;
+                    }
+                }
+
+                AiCustomSettingsStorageDto dto = BuildProtectedDto(settings, protectedKey);
+                lock (SyncRoot)
+                {
+                    // 原子替换（临时文件写完再换名，不生成 .bak 备份），绝不写明文字段
+                    if (!JsonFileHelper.TrySaveJsonAtomic(path, dto))
+                    {
+                        errorMessage = "写入 ai-settings.json 失败，请检查目录权限。";
+                        return false;
+                    }
+
+                    CleanupBackupFiles(configDir, path);
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning("AiCustomSettingsStore 保存设置异常: " + ex.GetType().Name);
+                errorMessage = "保存 AI 设置失败，未写入明文文件。";
+                return false;
+            }
+        }
+
+        private static bool TryMigrateToProtectedFileLocked(
+            string configDir,
+            string path,
+            AiCustomSettings settings,
+            string existingProtectedText,
+            ISecretProtector protector)
+        {
+            try
+            {
+                string protectedKey = existingProtectedText;
+                if (string.IsNullOrWhiteSpace(protectedKey) && !string.IsNullOrWhiteSpace(settings.ApiKey))
+                {
+                    protectedKey = protector.Protect(settings.ApiKey);
+                    if (string.IsNullOrWhiteSpace(protectedKey))
+                    {
+                        return false;
+                    }
+                }
+
+                AiCustomSettingsStorageDto migratedDto = BuildProtectedDto(
+                    settings,
+                    string.IsNullOrWhiteSpace(protectedKey) ? null : protectedKey);
+                return JsonFileHelper.TrySaveJsonAtomic(path, migratedDto);
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning("AiCustomSettingsStore 迁移旧明文设置失败: " + ex.GetType().Name);
+                return false;
+            }
+        }
+
+        private static AiCustomSettingsStorageDto BuildProtectedDto(AiCustomSettings settings, string protectedKey)
+        {
+            return new AiCustomSettingsStorageDto
+            {
+                UseCustom = settings.UseCustom,
+                PresetId = string.IsNullOrWhiteSpace(settings.PresetId)
+                    ? AiProviderPresets.DeepSeekId
+                    : settings.PresetId,
+                BaseUrl = settings.BaseUrl ?? string.Empty,
+                LegacyApiKey = null,
+                Model = settings.Model ?? string.Empty,
+                ApiKeyProtected = string.IsNullOrWhiteSpace(protectedKey) ? null : protectedKey,
+                LegacyApiKeyLower = null,
+                ApiKeyProtectedUpper = null
+            };
+        }
+
+        private static void CleanupBackupFiles(string configDir, string mainSettingsPath)
+        {
+            if (string.IsNullOrWhiteSpace(configDir) || !Directory.Exists(configDir))
+            {
+                return;
+            }
+
+            try
+            {
+                string mainFullPath = Path.GetFullPath(mainSettingsPath);
+                string[] files = Directory.GetFiles(configDir, "*", SearchOption.TopDirectoryOnly);
+                for (int i = 0; i < files.Length; i++)
+                {
+                    string file = files[i];
+                    if (string.IsNullOrWhiteSpace(file))
+                    {
+                        continue;
+                    }
+
+                    string name = Path.GetFileName(file);
+                    // 只清程序自己生成的旧设置备份/临时文件（精确文件名），
+                    // 不碰任何仅名字里带 ai-settings 的用户文件。
+                    if (!string.Equals(name, SettingsFileName + ".tmp", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(name, SettingsFileName + ".bak", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    string full = Path.GetFullPath(file);
+                    if (string.Equals(full, mainFullPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        FileAttributes attrs = File.GetAttributes(full);
+                        if ((attrs & FileAttributes.ReadOnly) != 0)
+                        {
+                            File.SetAttributes(full, attrs & ~FileAttributes.ReadOnly);
+                        }
+
+                        File.Delete(full);
+                    }
+                    catch
+                    {
+                        // 忽略单个备份清理异常
+                    }
+                }
             }
             catch
             {
-                return false;
+                // 忽略枚举异常
             }
+        }
+
+        private static string FirstNonEmptyTrimmed(string first, string second)
+        {
+            if (!string.IsNullOrWhiteSpace(first))
+            {
+                return first.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(second))
+            {
+                return second.Trim();
+            }
+
+            return string.Empty;
+        }
+
+        private static string FirstNonEmptyRaw(string first, string second)
+        {
+            if (!string.IsNullOrWhiteSpace(first))
+            {
+                return first;
+            }
+
+            if (!string.IsNullOrWhiteSpace(second))
+            {
+                return second;
+            }
+
+            return string.Empty;
         }
     }
 }

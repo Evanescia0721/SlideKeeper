@@ -11,8 +11,6 @@ namespace SlideKeeper.Agent
 {
     internal static class SweepPathHelper
     {
-        private static readonly char[] PathSeparators = { '\\', '/' };
-
         private sealed class DirQueueNode
         {
             public string Path { get; set; }
@@ -58,168 +56,52 @@ namespace SlideKeeper.Agent
 
         public static List<string> NormalizeExclusionList(IEnumerable<string> rawExclusions)
         {
-            var list = new List<string>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            if (rawExclusions == null)
-            {
-                return list;
-            }
-
-            foreach (string raw in rawExclusions)
-            {
-                if (string.IsNullOrWhiteSpace(raw))
-                {
-                    continue;
-                }
-
-                string normalized = NormalizeDirectoryPath(raw);
-                if (!string.IsNullOrEmpty(normalized) && seen.Add(normalized))
-                {
-                    list.Add(normalized);
-                }
-            }
-
-            return list;
+            return AutoArchiveExclusionHelper.NormalizeExclusionList(rawExclusions);
         }
 
         public static bool ShouldEnterDirectoryAttributes(FileAttributes attributes)
         {
-            const FileAttributes blockedAttributes =
-                FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System;
-            return (attributes & blockedAttributes) == 0;
+            return AutoArchiveExclusionHelper.ShouldEnterDirectoryAttributes(attributes);
         }
 
         public static bool IsExcludedDirectory(string candidateDir, IReadOnlyList<string> excludedDirs)
         {
-            if (string.IsNullOrWhiteSpace(candidateDir) || excludedDirs == null || excludedDirs.Count == 0)
-            {
-                return false;
-            }
-
-            string normalizedCandidate = NormalizeDirectoryPath(candidateDir);
-            if (string.IsNullOrEmpty(normalizedCandidate))
-            {
-                return false;
-            }
-
-            for (int i = 0; i < excludedDirs.Count; i++)
-            {
-                if (IsPathEqualOrSubtree(normalizedCandidate, excludedDirs[i]))
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            return AutoArchiveExclusionHelper.IsExcludedDirectory(candidateDir, excludedDirs);
         }
 
         public static bool IsPathEqualOrSubtree(string candidateDir, string excludedRoot)
         {
-            string normCandidate = NormalizeDirectoryPath(candidateDir);
-            string normExcluded = NormalizeDirectoryPath(excludedRoot);
-            if (string.IsNullOrEmpty(normCandidate) || string.IsNullOrEmpty(normExcluded))
-            {
-                return false;
-            }
-
-            string cmpCandidate = normCandidate.Replace('/', '\\');
-            string cmpExcluded = normExcluded.Replace('/', '\\');
-
-            if (string.Equals(cmpCandidate, cmpExcluded, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            string prefix = cmpExcluded.EndsWith("\\", StringComparison.Ordinal)
-                ? cmpExcluded
-                : cmpExcluded + "\\";
-            return cmpCandidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+            return AutoArchiveExclusionHelper.IsPathEqualOrSubtree(candidateDir, excludedRoot);
         }
 
         public static string ExtractDirectoryName(string dirPath)
         {
-            string normalized = NormalizeDirectoryPath(dirPath);
-            if (string.IsNullOrEmpty(normalized) || IsWindowsDriveRootOnly(normalized) || normalized == "/")
-            {
-                return string.Empty;
-            }
-
-            int lastSep = normalized.LastIndexOfAny(PathSeparators);
-            return lastSep >= 0 ? normalized.Substring(lastSep + 1) : normalized;
+            return AutoArchiveExclusionHelper.ExtractDirectoryName(dirPath);
         }
 
         public static string NormalizeDirectoryPath(string rawPath)
         {
-            if (string.IsNullOrWhiteSpace(rawPath))
-            {
-                return string.Empty;
-            }
-
-            string trimmed = rawPath.Trim();
-            if (IsWindowsDriveOrUncPath(trimmed))
-            {
-                return NormalizeWindowsStylePath(trimmed);
-            }
-
-            try
-            {
-                string fullPath = Path.GetFullPath(trimmed);
-                if (fullPath.Length > 1 && !IsWindowsDriveRootOnly(fullPath))
-                {
-                    fullPath = fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                }
-
-                return fullPath;
-            }
-            catch
-            {
-                return string.Empty;
-            }
+            return AutoArchiveExclusionHelper.NormalizeDirectoryPath(rawPath);
         }
 
         public static char DetectPreferredSeparator(string path)
         {
-            if (IsWindowsDriveOrUncPath(path) || path.IndexOf('\\') >= 0)
-            {
-                return '\\';
-            }
-
-            if (path.IndexOf('/') >= 0)
-            {
-                return '/';
-            }
-
-            return Path.DirectorySeparatorChar;
+            return AutoArchiveExclusionHelper.DetectPreferredSeparator(path);
         }
 
         public static bool IsWindowsDriveOrUncPath(string path)
         {
-            if (string.IsNullOrEmpty(path))
-            {
-                return false;
-            }
-
-            if (path.Length >= 3 && IsAsciiLetter(path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/'))
-            {
-                return true;
-            }
-
-            return path.Length >= 2 && path[0] == '\\' && path[1] == '\\';
+            return AutoArchiveExclusionHelper.IsWindowsDriveOrUncPath(path);
         }
 
         public static bool IsWindowsDriveRootOnly(string path)
         {
-            return !string.IsNullOrEmpty(path)
-                && path.Length == 3
-                && IsAsciiLetter(path[0])
-                && path[1] == ':'
-                && (path[2] == '\\' || path[2] == '/');
+            return AutoArchiveExclusionHelper.IsWindowsDriveRootOnly(path);
         }
 
         public static bool IsAsciiLetter(char ch)
         {
-            return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+            return AutoArchiveExclusionHelper.IsAsciiLetter(ch);
         }
 
         public static List<UserFolderSweeper.ScanRootEntry> FilterAndDeduplicateRoots(
@@ -624,7 +506,8 @@ namespace SlideKeeper.Agent
             int maxEnqueuedCandidates,
             Func<string, bool> preEnqueuePredicate = null)
         {
-            if (!FileFilterHelper.IsCandidateFileName(filePath, config))
+            if (!FileFilterHelper.IsCandidateFileName(filePath, config)
+                || (previewCollector != null && ChatSourceGuard.IsProtected(filePath, config)))
             {
                 return CandidateEnqueueOutcome.SkippedFilterOrSize;
             }
@@ -666,6 +549,8 @@ namespace SlideKeeper.Agent
 
                 if (previewCollector != null)
                 {
+                    if (DownloadFolderWatcher.IsPartialDownload(filePath))
+                        return CandidateEnqueueOutcome.SkippedFilterOrSize;
                     return previewCollector(filePath, length.Value, predictedSubject)
                         ? CandidateEnqueueOutcome.Enqueued
                         : CandidateEnqueueOutcome.SkippedFilterOrSize;
@@ -712,63 +597,6 @@ namespace SlideKeeper.Agent
         {
             var info = new FileInfo(filePath);
             return info.Exists ? (long?)info.Length : null;
-        }
-
-        private static string NormalizeWindowsStylePath(string path)
-        {
-            if (Path.DirectorySeparatorChar == '\\')
-            {
-                try
-                {
-                    string fullPath = Path.GetFullPath(path);
-                    if (!IsWindowsDriveRootOnly(fullPath))
-                    {
-                        fullPath = fullPath.TrimEnd('\\', '/');
-                    }
-
-                    return fullPath;
-                }
-                catch
-                {
-                    return string.Empty;
-                }
-            }
-
-            string replaced = path.Replace('/', '\\');
-            bool isUnc = replaced.StartsWith("\\\\", StringComparison.Ordinal);
-            var sb = new StringBuilder(replaced.Length);
-            bool prevSlash = false;
-
-            for (int i = 0; i < replaced.Length; i++)
-            {
-                char ch = replaced[i];
-                if (ch == '\\')
-                {
-                    if (i < 2 && isUnc)
-                    {
-                        sb.Append(ch);
-                    }
-                    else if (!prevSlash)
-                    {
-                        sb.Append(ch);
-                    }
-
-                    prevSlash = true;
-                }
-                else
-                {
-                    sb.Append(ch);
-                    prevSlash = false;
-                }
-            }
-
-            string normalized = sb.ToString();
-            if (!IsWindowsDriveRootOnly(normalized) && !(isUnc && normalized.Length <= 2))
-            {
-                normalized = normalized.TrimEnd('\\');
-            }
-
-            return normalized;
         }
     }
 }
